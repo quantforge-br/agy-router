@@ -1,0 +1,50 @@
+# Dokploy compose stack for agy-router (https://agy.quantforge.com.br).
+# The runtime config is stored base64-encoded in APP_CONFIG_B64 (Dokploy env)
+# and decoded to /CLIProxyAPI/config.yaml at container start, mirroring the
+# existing cliproxyapi deployment on the same host.
+services:
+  cli-proxy-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-none}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    image: agy-router:local
+    container_name: agy-router
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c", "echo $APP_CONFIG_B64 | base64 -d > /CLIProxyAPI/config.yaml && exec /CLIProxyAPI/CLIProxyAPI"]
+    environment:
+      - TZ=${TZ:-America/Sao_Paulo}
+      - GIN_MODE=release
+      - MANAGEMENT_PASSWORD=${MANAGEMENT_PASSWORD}
+      - APP_CONFIG_B64
+    expose:
+      - "8317"
+    volumes:
+      - agy-router-auths:/root/.cli-proxy-api
+      - agy-router-logs:/CLIProxyAPI/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8317"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 128M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  agy-router-auths:
+    driver: local
+  agy-router-logs:
+    driver: local
