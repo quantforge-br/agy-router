@@ -134,6 +134,9 @@ type Config struct {
 	// Routing controls credential selection behavior.
 	Routing RoutingConfig `yaml:"routing" json:"routing"`
 
+	// Ingress configures the native Antigravity CLI /v1internal ingress.
+	Ingress IngressConfig `yaml:"ingress" json:"ingress"`
+
 	// WebsocketAuth enables or disables authentication for the WebSocket API.
 	WebsocketAuth bool `yaml:"ws-auth" json:"ws-auth"`
 

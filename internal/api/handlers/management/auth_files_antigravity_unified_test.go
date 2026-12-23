@@ -100,7 +100,7 @@ func TestStartOAuthV8AntigravityUnifiedDefaultLoopbackFlow(t *testing.T) {
 	}
 	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
 
-	wantRedirect := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
+	wantRedirect := fmt.Sprintf("http://localhost:%d%s", antigravity.CallbackPort, antigravity.CallbackPath)
 	parsedURL, errParse := url.Parse(startResp.URL)
 	if errParse != nil {
 		t.Fatalf("parse auth URL: %v", errParse)

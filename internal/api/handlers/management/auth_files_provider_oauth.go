@@ -775,6 +775,9 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	authSvc := newAntigravityOAuthService(cfg)
+	if setter, ok := authSvc.(interface{ SetUserAgent(string) }); ok {
+		setter.SetUserAgent(antigravity.DefaultCLIUserAgent())
+	}
 
 	state, errState := misc.GenerateRandomState()
 	if errState != nil {
@@ -804,7 +807,7 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		}
 	}
 
-	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
+	redirectURI := fmt.Sprintf("http://localhost:%d%s", antigravity.CallbackPort, antigravity.CallbackPath)
 	var authURL string
 	switch {
 	case supportsUnified:

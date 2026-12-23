@@ -135,7 +135,7 @@ func assertLoadCodeAssistHeaders(t *testing.T, req *http.Request) {
 		t.Fatalf("X-Goog-Api-Client = %q, want empty", got)
 	}
 	userAgent := req.Header.Get("User-Agent")
-	if !strings.HasPrefix(userAgent, "antigravity/hub/") {
+	if !strings.HasPrefix(userAgent, "antigravity/cli/") {
 		t.Fatalf("User-Agent = %q", userAgent)
 	}
 	if strings.Contains(userAgent, "google-api-nodejs-client/") {
@@ -155,7 +155,7 @@ func assertOnboardUserHeaders(t *testing.T, req *http.Request) {
 		t.Fatalf("X-Goog-Api-Client = %q, want empty", got)
 	}
 	userAgent := req.Header.Get("User-Agent")
-	if !strings.HasPrefix(userAgent, "antigravity/hub/") {
+	if !strings.HasPrefix(userAgent, "antigravity/cli/") {
 		t.Fatalf("User-Agent = %q", userAgent)
 	}
 	if strings.Contains(userAgent, "google-api-nodejs-client/") {
@@ -207,8 +207,8 @@ func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
 	}
-	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-		t.Fatalf("TLSClientConfig.NextProtos = %#v, want empty", tr.TLSClientConfig)
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+		t.Fatalf("TLSClientConfig.NextProtos = %#v, want [http/1.1]", tr.TLSClientConfig)
 	}
 	if tr.MaxIdleConnsPerHost != -1 {
 		t.Fatalf("MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)
@@ -250,14 +250,14 @@ func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 		}
 	}()
 
-	if len(advertisedALPN) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	if len(advertisedALPN) != 1 || advertisedALPN[0] != "http/1.1" {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", advertisedALPN)
 	}
 	if reqProto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
 	}
-	if negotiatedProto != "" {
-		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProto)
+	if negotiatedProto != "" && negotiatedProto != "http/1.1" {
+		t.Fatalf("negotiated ALPN = %q, want empty or http/1.1", negotiatedProto)
 	}
 }
 
@@ -320,14 +320,14 @@ func TestNewAntigravityAuthOverridesBaseTransportHTTP2Protocols(t *testing.T) {
 		}
 	}()
 
-	if len(advertisedALPN) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	if len(advertisedALPN) != 1 || advertisedALPN[0] != "http/1.1" {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", advertisedALPN)
 	}
 	if reqProto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
 	}
-	if negotiatedProto != "" {
-		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProto)
+	if negotiatedProto != "" && negotiatedProto != "http/1.1" {
+		t.Fatalf("negotiated ALPN = %q, want empty or http/1.1", negotiatedProto)
 	}
 }
 
@@ -949,7 +949,7 @@ func TestFetchProjectIDAndOnboardUserBoundResponseBodyReads(t *testing.T) {
 
 func TestFetchProjectIDLoadCodeAssistSetsFullEligibilityCheckMode(t *testing.T) {
 	auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		assertJSONContains(t, req, `"mode":"FULL_ELIGIBILITY_CHECK"`)
+		assertJSONNotContains(t, req, `"mode"`)
 		return jsonResponse(`{"cloudaicompanionProject":"proj-mode-check"}`), nil
 	})})
 	projectID, err := auth.FetchProjectID(context.Background(), "access-token")
@@ -1104,7 +1104,7 @@ func TestAntigravityAuthDynamicEndpointURLAndOnboardingFlow(t *testing.T) {
 			seenURLs = append(seenURLs, req.URL.String())
 			switch req.URL.String() {
 			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
-				assertJSONContains(t, req, `"mode":"FULL_ELIGIBILITY_CHECK"`)
+				assertJSONNotContains(t, req, `"mode"`)
 				return jsonResponse(`{"endpointUrl":"https://autopush-cloudcode-pa.sandbox.googleapis.com/","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
 			case "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal:onboardUser":
 				assertOnboardUserHeaders(t, req)
@@ -1417,7 +1417,7 @@ func TestClaimAICodeBankedQuotaReset(t *testing.T) {
 			if got := req.Header.Get("Content-Type"); got != "application/json" {
 				t.Fatalf("Content-Type = %q", got)
 			}
-			if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/hub/") {
+			if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/cli/") {
 				t.Fatalf("User-Agent = %q", got)
 			}
 			if got := req.Header.Get("X-Goog-Api-Client"); !strings.HasPrefix(got, "gl-go/") {
@@ -1829,7 +1829,7 @@ func TestOnboardUserSinglePostAndLROGetPolling(t *testing.T) {
 				if got := req.Header.Get("X-Goog-Api-Client"); got != "" {
 					t.Fatalf("GET X-Goog-Api-Client = %q, want omitted", got)
 				}
-				if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/hub/") || strings.Contains(got, "google-api-nodejs-client/") {
+				if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/cli/") || strings.Contains(got, "google-api-nodejs-client/") {
 					t.Fatalf("GET User-Agent = %q, want pure-Go Hub UA", got)
 				}
 				if n < 2 {

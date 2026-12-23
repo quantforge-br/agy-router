@@ -57,7 +57,7 @@ func TestLoginOAuthHTTPResponsesDoNotRedirectOrReadUnboundedBodies(t *testing.T)
 				o := NewAntigravityAuth(nil, client)
 				var err error
 				if kind == "token" {
-					_, err = o.ExchangeCodeForTokensWithPKCE(t.Context(), "mock-code", "http://localhost:51121/oauth-callback", "mock-verifier")
+					_, err = o.ExchangeCodeForTokensWithPKCE(t.Context(), "mock-code", "http://localhost:51121/auth/callback", "mock-verifier")
 				} else {
 					_, err = o.FetchUserInfo(t.Context(), "mock-access-token")
 				}

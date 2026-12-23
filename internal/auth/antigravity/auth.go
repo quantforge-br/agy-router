@@ -159,6 +159,7 @@ type AntigravityAuth struct {
 	endpointURL            string
 	authMode               string
 	accountTrack           string
+	userAgent              string
 	onboardPollIntervalSet bool
 	onboardPollInterval    time.Duration
 	onboardMaxPollAttempts int
@@ -207,6 +208,28 @@ func (o *AntigravityAuth) AccountTrack() string {
 	track := o.accountTrack
 	o.endpointMu.RUnlock()
 	return track
+}
+
+// SetUserAgent overrides the User-Agent used by control-plane, onboarding and
+// probe requests. An empty value restores the platform/default CLI User-Agent.
+func (o *AntigravityAuth) SetUserAgent(userAgent string) {
+	if o == nil {
+		return
+	}
+	o.endpointMu.Lock()
+	o.userAgent = strings.TrimSpace(userAgent)
+	o.endpointMu.Unlock()
+}
+
+// UserAgent returns the explicitly configured User-Agent override, if any.
+func (o *AntigravityAuth) UserAgent() string {
+	if o == nil {
+		return ""
+	}
+	o.endpointMu.RLock()
+	ua := o.userAgent
+	o.endpointMu.RUnlock()
+	return ua
 }
 
 // ValidateAntigravityDynamicEndpointURL validates and normalizes a dynamic
@@ -1061,14 +1084,25 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	} else {
 		owned.TLSClientConfig = &tls.Config{}
 	}
-	owned.TLSClientConfig.NextProtos = nil
+	owned.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	owned.MaxIdleConnsPerHost = -1
 	client.Transport = owned
 	return client
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
-	return misc.AntigravityUserAgentForPlatform(o.platform)
+	if o != nil {
+		o.endpointMu.RLock()
+		override := o.userAgent
+		o.endpointMu.RUnlock()
+		if override != "" {
+			return override
+		}
+	}
+	if o != nil && strings.TrimSpace(o.platform) != "" {
+		return misc.AntigravityUserAgentForPlatform(o.platform)
+	}
+	return DefaultCLIUserAgent()
 }
 
 func (o *AntigravityAuth) onboardUserAgent() string {
@@ -1154,7 +1188,7 @@ func (o *AntigravityAuth) BuildAuthURL(state, redirectURI string) string {
 // is non-empty, it attaches PKCE S256 parameters (code_challenge and code_challenge_method=S256).
 func (o *AntigravityAuth) BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", CallbackPort)
+		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
 	}
 	return buildAntigravityAuthURL(ClientID, strings.Join(Scopes, " "), state, redirectURI, codeChallenge)
 }
@@ -1164,7 +1198,7 @@ func (o *AntigravityAuth) BuildAuthURLWithPKCE(state, redirectURI, codeChallenge
 // when redirectURI is empty.
 func (o *AntigravityAuth) BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", CallbackPort)
+		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
 	}
 	return buildAntigravityAuthURL(UnifiedClientID, FlexibleAPIScope, state, redirectURI, codeChallenge)
 }
@@ -1207,7 +1241,7 @@ func (o *AntigravityAuth) ExchangeCodeForTokensWithPKCE(ctx context.Context, cod
 // the returned access token carries the full Antigravity scope set required for discovery.
 func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", CallbackPort)
+		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
 	}
 	token, errExchange := o.exchangeCodeForTokensWithClient(ctx, UnifiedClientID, UnifiedClientSecret, code, redirectURI, codeVerifier)
 	if errExchange != nil {
@@ -1340,7 +1374,6 @@ func (o *AntigravityAuth) fetchUserInfo(ctx context.Context, accessToken string,
 		return userInfo{}, fmt.Errorf("antigravity userinfo: create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("User-Agent", o.shortUserAgent())
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {

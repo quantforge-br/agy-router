@@ -97,7 +97,7 @@ func GetKimiModels() []*ModelInfo {
 
 // GetAntigravityModels returns the standard Antigravity model definitions.
 func GetAntigravityModels() []*ModelInfo {
-	return cloneModelInfos(getModels().Antigravity)
+	return cloneModelInfos(WithAntigravityBuiltins(getModels().Antigravity))
 }
 
 // AntigravityWebSearchModelFor returns the Antigravity model that should run a
@@ -594,7 +594,7 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
 		return data.Kimi
 	case "antigravity":
-		return data.Antigravity
+		return WithAntigravityBuiltins(data.Antigravity)
 	case "xai", "x-ai", "grok":
 		return WithXAIBuiltins(data.XAI)
 	case "copilot":
@@ -802,7 +802,7 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 		data.AIStudio,
 		data.CodexPro,
 		data.Kimi,
-		data.Antigravity,
+		WithAntigravityBuiltins(data.Antigravity),
 		data.XAI,
 		data.Meta,
 		data.Copilot,

@@ -9,7 +9,7 @@ import (
 )
 
 func TestConfiguredHubPlatform(t *testing.T) {
-	for _, tc := range []struct{ platform, os, arch string }{{"", "darwin", "arm64"}, {"windows/amd64", "windows", "amd64"}, {"host", runtime.GOOS, runtime.GOARCH}} {
+	for _, tc := range []struct{ platform, os, arch string }{{"", "linux", "amd64"}, {"windows/amd64", "windows", "amd64"}, {"host", runtime.GOOS, runtime.GOARCH}} {
 		cfg := &config.Config{}
 		cfg.Antigravity.UserAgentPlatform = tc.platform
 		svc := NewAntigravityAuth(cfg, &http.Client{})

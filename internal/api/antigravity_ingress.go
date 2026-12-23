@@ -1,0 +1,755 @@
+package api
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	nativeIngressMaxBodyBytes     = 64 << 20
+	nativeIngressMaxErrorBytes    = 8 << 20
+	nativeIngressDefaultGzipBytes = 4096
+)
+
+func isAntigravityNativeIngressPath(path string) bool {
+	return strings.HasPrefix(path, "/v1internal:") || strings.HasPrefix(path, "/v1alpha:")
+}
+
+func writeNativeError(c *gin.Context, status int, message string) {
+	if c == nil {
+		return
+	}
+	statusText := http.StatusText(status)
+	switch status {
+	case http.StatusUnauthorized:
+		statusText = "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		statusText = "PERMISSION_DENIED"
+	case http.StatusTooManyRequests:
+		statusText = "RESOURCE_EXHAUSTED"
+	}
+	c.Header("Content-Type", "application/json")
+	c.JSON(status, gin.H{"error": gin.H{"code": status, "message": message, "status": statusText}})
+}
+
+func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
+	if s == nil || c == nil || c.Request == nil || c.Request.URL == nil {
+		return
+	}
+	cfg := s.getConfig()
+	if cfg == nil || !cfg.Ingress.IsEnabled() {
+		writeNativeError(c, http.StatusNotFound, "native ingress disabled")
+		return
+	}
+	if !authorizeNativeIngress(c, cfg) {
+		c.Header("WWW-Authenticate", "Bearer")
+		writeNativeError(c, http.StatusUnauthorized, "invalid ingress credential")
+		return
+	}
+	if c.Request.Method == http.MethodOptions {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	if s.handlers == nil || s.handlers.AuthManager == nil {
+		writeNativeError(c, http.StatusServiceUnavailable, "auth manager unavailable")
+		return
+	}
+	if s.handlers.AuthManager.HomeEnabled() {
+		writeNativeError(c, http.StatusServiceUnavailable, "native ingress unavailable while Home mode is enabled")
+		return
+	}
+
+	start := time.Now()
+	body, errBody := readNativeIngressBody(c.Request)
+	if errBody != nil {
+		status := http.StatusBadRequest
+		if errors.Is(errBody, errTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeNativeError(c, status, errBody.Error())
+		return
+	}
+	model := extractNativeIngressModel(body)
+	selectionHeaders := c.Request.Header.Clone()
+	if selectionHeaders == nil {
+		selectionHeaders = make(http.Header)
+	}
+	if !hasAntigravitySessionIdentity(body) {
+		if clientID := strings.TrimSpace(c.GetHeader("X-Agy-Client-Id")); clientID != "" {
+			selectionHeaders.Set("X-Session-ID", "client:"+clientID)
+		}
+	}
+
+	manager := s.handlers.AuthManager
+	executor, okExec := manager.Executor("antigravity")
+	if !okExec || executor == nil {
+		writeNativeError(c, http.StatusServiceUnavailable, "antigravity executor unavailable")
+		return
+	}
+	preparer, _ := executor.(coreauth.RequestAuthPreparer)
+
+	opts := cliproxyexecutor.Options{
+		Stream:          strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent") || c.Request.URL.Query().Get("alt") == "sse",
+		Alt:             c.Request.URL.Query().Get("alt"),
+		Headers:         selectionHeaders,
+		OriginalRequest: body,
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		Metadata:        map[string]any{},
+	}
+	pool := cfg.IngressPool()
+	maxRetry := manager.MaxRetryCredentials()
+	tried := make(map[string]struct{})
+	var lastResponse *nativeIngressAttempt
+	var lastErr error
+
+	for attempt := 0; ; attempt++ {
+		if maxRetry > 0 && attempt >= maxRetry {
+			break
+		}
+		selected, errSelect := s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool)
+		if errSelect != nil {
+			if lastResponse != nil {
+				writeNativeIngressAttempt(c, lastResponse)
+				return
+			}
+			status := http.StatusServiceUnavailable
+			if authErr, ok := errSelect.(*coreauth.Error); ok && authErr.HTTPStatus >= 400 {
+				status = authErr.HTTPStatus
+			}
+			writeNativeError(c, status, errSelect.Error())
+			return
+		}
+		if selected == nil {
+			break
+		}
+		tried[selected.ID] = struct{}{}
+		if requestedVersion := strings.TrimSpace(c.GetHeader("X-Agy-CLI-Version")); requestedVersion != "" {
+			requestedCL := strings.TrimSpace(c.GetHeader("X-Agy-CLI-Cl"))
+			if profile, okProfile := antigravity.ProfileForMetadata(latestAuthSnapshot(manager, selected).Metadata); okProfile {
+				if profile.CLIVersion != requestedVersion || (requestedCL != "" && profile.CL != requestedCL) {
+					writeNativeError(c, http.StatusConflict, fmt.Sprintf("ingress pin mismatch: router profile %s/%s does not match shim %s/%s", profile.CLIVersion, profile.CL, requestedVersion, requestedCL))
+					return
+				}
+			}
+		}
+
+		if preparer != nil && preparer.ShouldPrepareRequestAuth(selected) {
+			prepared, errPrep := manager.PrepareRequestAuth(c.Request.Context(), preparer, selected)
+			if errPrep != nil {
+				if c.Request.Context().Err() != nil {
+					writeNativeError(c, http.StatusGatewayTimeout, "client disconnected")
+					return
+				}
+				status := nativeStatusFromError(errPrep)
+				if status == 0 {
+					status = http.StatusBadGateway
+				}
+				latest := latestAuthSnapshot(manager, selected)
+				recordNativeIngressFailure(c.Request.Context(), manager, latest, model, opts, status, nil, []byte(errPrep.Error()), 0)
+				lastErr = errPrep
+				continue
+			}
+			if prepared != nil {
+				selected = prepared
+			}
+		}
+
+		alreadyRefreshed := false
+		for {
+			attemptResp, retryAuth, errAttempt := s.executeNativeIngressAttempt(c, cfg, manager, executor, selected, model, opts, body, alreadyRefreshed)
+			if errAttempt != nil {
+				if c.Request.Context().Err() != nil {
+					writeNativeError(c, http.StatusGatewayTimeout, "client disconnected")
+					return
+				}
+				lastErr = errAttempt
+				break
+			}
+			if retryAuth != nil {
+				selected = retryAuth
+				alreadyRefreshed = true
+				continue
+			}
+			if attemptResp.retry {
+				attemptResp.accountID = selected.ID
+				if profile, okProfile := antigravity.ParseClientProfile(latestAuthSnapshot(manager, selected).Metadata); okProfile {
+					attemptResp.profileID = profile.ProfileID
+				}
+				lastResponse = attemptResp
+				lastErr = attemptResp.err
+				break
+			}
+			attemptResp.accountID = selected.ID
+			if profile, okProfile := antigravity.ParseClientProfile(latestAuthSnapshot(manager, selected).Metadata); okProfile {
+				attemptResp.profileID = profile.ProfileID
+			}
+			if attemptResp.stream != nil {
+				defer func() { _ = attemptResp.stream.Close() }()
+			}
+			writeNativeIngressAttempt(c, attemptResp)
+			log.Debugf("antigravity ingress: path=%s model=%s auth=%s status=%d duration_ms=%d bytes=%d sse=%v",
+				c.Request.URL.Path, model, selected.ID, attemptResp.status, time.Since(start).Milliseconds(), attemptResp.written, attemptResp.sse)
+			return
+		}
+	}
+
+	if lastResponse != nil {
+		writeNativeIngressAttempt(c, lastResponse)
+		return
+	}
+	if lastErr != nil {
+		status := nativeStatusFromError(lastErr)
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		writeNativeError(c, status, lastErr.Error())
+		return
+	}
+	writeNativeError(c, http.StatusServiceUnavailable, "no eligible antigravity account")
+}
+
+func authorizeNativeIngress(c *gin.Context, cfg *config.Config) bool {
+	key := cfg.EffectiveIngressKey()
+	if key == "" {
+		return false
+	}
+	headerName := cfg.EffectiveIngressHeader()
+	provided := strings.TrimSpace(c.GetHeader(headerName))
+	if strings.EqualFold(headerName, "Authorization") {
+		if token, ok := strings.CutPrefix(provided, "Bearer "); ok {
+			provided = strings.TrimSpace(token)
+		} else if token, ok := strings.CutPrefix(provided, "bearer "); ok {
+			provided = strings.TrimSpace(token)
+		}
+	}
+	if provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(key)) == 1
+}
+
+var errTooLarge = errors.New("request body exceeds native ingress limit")
+
+func readNativeIngressBody(req *http.Request) ([]byte, error) {
+	if req == nil || req.Body == nil || req.Body == http.NoBody {
+		return nil, nil
+	}
+	raw, errRead := io.ReadAll(io.LimitReader(req.Body, nativeIngressMaxBodyBytes+1))
+	if errRead != nil {
+		return nil, fmt.Errorf("read request body: %w", errRead)
+	}
+	if len(raw) > nativeIngressMaxBodyBytes {
+		return nil, errTooLarge
+	}
+	encoding := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+		return raw, nil
+	case "gzip":
+		reader, errGzip := gzip.NewReader(bytes.NewReader(raw))
+		if errGzip != nil {
+			return nil, fmt.Errorf("decode gzip request: %w", errGzip)
+		}
+		defer func() { _ = reader.Close() }()
+		decoded, errDecode := io.ReadAll(io.LimitReader(reader, nativeIngressMaxBodyBytes+1))
+		if errDecode != nil {
+			return nil, fmt.Errorf("decode gzip request: %w", errDecode)
+		}
+		if len(decoded) > nativeIngressMaxBodyBytes {
+			return nil, errTooLarge
+		}
+		return decoded, nil
+	default:
+		return nil, fmt.Errorf("unsupported Content-Encoding %q", encoding)
+	}
+}
+
+func extractNativeIngressModel(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	root := util.ParseGJSONBytesNoCopy(body)
+	if !root.IsObject() {
+		return ""
+	}
+	if model := strings.TrimSpace(root.Get("model").String()); model != "" {
+		return model
+	}
+	if model := strings.TrimSpace(root.Get("request.model").String()); model != "" {
+		return model
+	}
+	return ""
+}
+
+func hasAntigravitySessionIdentity(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(body)
+	if !root.IsObject() {
+		return false
+	}
+	for _, path := range []string{
+		"request.labels.cascade_id", "labels.cascade_id",
+		"request.labels.root_cascade_id", "labels.root_cascade_id",
+		"request.sessionId", "sessionId", "session_id",
+	} {
+		if strings.TrimSpace(root.Get(path).String()) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) selectNativeIngressAuth(ctx context.Context, manager *coreauth.Manager, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, pool []string) (*coreauth.Auth, error) {
+	if len(pool) == 0 {
+		selected, errSelect := manager.SelectAuthExcluding(ctx, "antigravity", model, opts, tried)
+		if errSelect != nil && model != "" && isNativeAuthNotFound(errSelect) {
+			// The native ingress must not depend on local model-catalog
+			// registration; when the requested model is not yet published for
+			// any account, fall back to ordinary credential selection and let
+			// the upstream model check/failover decide.
+			if fallback, errFallback := manager.SelectAuthExcluding(ctx, "antigravity", "", opts, tried); errFallback == nil && fallback != nil {
+				return fallback, nil
+			}
+		}
+		return selected, errSelect
+	}
+	allowed := make(map[string]struct{}, len(pool))
+	for _, entry := range pool {
+		allowed[strings.ToLower(strings.TrimSpace(entry))] = struct{}{}
+	}
+	var lastErr error
+	for {
+		selected, errSelect := manager.SelectAuthExcluding(ctx, "antigravity", model, opts, tried)
+		if errSelect != nil {
+			if model != "" && isNativeAuthNotFound(errSelect) {
+				selected, errSelect = manager.SelectAuthExcluding(ctx, "antigravity", "", opts, tried)
+			}
+		}
+		if errSelect != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errSelect
+		}
+		if selected == nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, nil
+		}
+		if nativeAuthInPool(selected, allowed) {
+			return selected, nil
+		}
+		tried[selected.ID] = struct{}{}
+		lastErr = &coreauth.Error{Code: "auth_not_found", Message: "no eligible credential in ingress pool", HTTPStatus: http.StatusServiceUnavailable}
+	}
+}
+
+func isNativeAuthNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil {
+		return authErr.Code == "auth_not_found"
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "auth_not_found")
+}
+
+func nativeAuthInPool(auth *coreauth.Auth, allowed map[string]struct{}) bool {
+	if auth == nil {
+		return false
+	}
+	candidates := []string{auth.ID, auth.FileName}
+	if auth.Attributes != nil {
+		candidates = append(candidates, auth.Attributes["path"], auth.Attributes["email"])
+	}
+	for _, candidate := range candidates {
+		trimmed := strings.ToLower(strings.TrimSpace(candidate))
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := allowed[trimmed]; ok {
+			return true
+		}
+		if base := strings.ToLower(strings.TrimSpace(auth.FileName)); base != "" {
+			if _, ok := allowed[base]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type nativeIngressAttempt struct {
+	status    int
+	headers   http.Header
+	body      []byte
+	stream    io.ReadCloser
+	retry     bool
+	err       error
+	accountID string
+	profileID string
+	sse       bool
+	written   int64
+}
+
+func nativeStatusFromError(err error) int {
+	if err == nil {
+		return 0
+	}
+	type statusCoder interface{ StatusCode() int }
+	var coder statusCoder
+	if errors.As(err, &coder) && coder != nil {
+		return coder.StatusCode()
+	}
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil {
+		return authErr.HTTPStatus
+	}
+	return 0
+}
+
+func latestAuthSnapshot(manager *coreauth.Manager, current *coreauth.Auth) *coreauth.Auth {
+	if manager != nil && current != nil {
+		if latest, ok := manager.GetByID(current.ID); ok && latest != nil {
+			return latest
+		}
+	}
+	return current
+}
+
+func nativeBaseURLForAuth(a *coreauth.Auth, path string) string {
+	base := ""
+	if a != nil {
+		if a.Attributes != nil {
+			base = strings.TrimSpace(a.Attributes["base_url"])
+			if base == "" {
+				base = strings.TrimSpace(a.Attributes["baseUrl"])
+			}
+		}
+		if base == "" && a.Metadata != nil {
+			for _, key := range []string{"base_url", "baseUrl", "api_base_url"} {
+				if value, ok := a.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+					base = strings.TrimSpace(value)
+					break
+				}
+			}
+		}
+	}
+	if base == "" {
+		if strings.HasPrefix(path, "/v1alpha:") {
+			return antigravity.AICodeAPIEndpoint
+		}
+		return antigravity.DailyAPIEndpoint
+	}
+	return strings.TrimRight(base, "/")
+}
+
+func encodeNativeIngressBody(cfg *config.Config, path string, decoded []byte) ([]byte, string) {
+	if len(decoded) == 0 || !(strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")) {
+		return decoded, ""
+	}
+	minBytes := nativeIngressDefaultGzipBytes
+	if cfg != nil && cfg.Antigravity.GzipRequestMinBytes != nil {
+		minBytes = *cfg.Antigravity.GzipRequestMinBytes
+	}
+	if minBytes < 0 || len(decoded) < minBytes {
+		return decoded, ""
+	}
+	var buf bytes.Buffer
+	writer := gzip.NewWriter(&buf)
+	if _, errWrite := writer.Write(decoded); errWrite != nil {
+		return decoded, ""
+	}
+	if errClose := writer.Close(); errClose != nil {
+		return decoded, ""
+	}
+	if buf.Len() >= len(decoded) {
+		return decoded, ""
+	}
+	return buf.Bytes(), "gzip"
+}
+
+func (s *Server) executeNativeIngressAttempt(
+	c *gin.Context,
+	cfg *config.Config,
+	manager *coreauth.Manager,
+	executor coreauth.ProviderExecutor,
+	selected *coreauth.Auth,
+	model string,
+	opts cliproxyexecutor.Options,
+	decodedBody []byte,
+	alreadyRefreshed bool,
+) (*nativeIngressAttempt, *coreauth.Auth, error) {
+	ctx := c.Request.Context()
+	path := c.Request.URL.Path
+	baseURL := nativeBaseURLForAuth(selected, path)
+	upstreamURL := baseURL + path
+	if rawQuery := c.Request.URL.RawQuery; rawQuery != "" {
+		upstreamURL += "?" + rawQuery
+	}
+	outboundBody, contentEncoding := encodeNativeIngressBody(cfg, path, decodedBody)
+	upstreamReq, errReq := http.NewRequestWithContext(ctx, c.Request.Method, upstreamURL, bytes.NewReader(outboundBody))
+	if errReq != nil {
+		return nil, nil, errReq
+	}
+	contentType := strings.TrimSpace(c.GetHeader("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	upstreamReq.Header.Set("Content-Type", contentType)
+	if contentEncoding != "" {
+		upstreamReq.Header.Set("Content-Encoding", contentEncoding)
+	}
+	// Copy the allow-listed native headers that HttpRequest forwards.
+	for _, name := range []string{"X-Goog-Request-Reason", "X-Vertex-AI-LLM-Shared-Request-Type"} {
+		if value := strings.TrimSpace(c.GetHeader(name)); value != "" {
+			upstreamReq.Header.Set(name, value)
+		}
+	}
+	authType, authValue := selected.AccountInfo()
+	helps.RecordAPIRequest(ctx, cfg, helps.UpstreamRequestLog{
+		URL:       upstreamURL,
+		Method:    c.Request.Method,
+		Headers:   upstreamReq.Header.Clone(),
+		Body:      decodedBody,
+		Provider:  "antigravity",
+		AuthID:    selected.ID,
+		AuthLabel: selected.Label,
+		AuthType:  authType,
+		AuthValue: authValue,
+	})
+
+	executionSeq := manager.NextExecutionSeq()
+	startedAt := time.Now()
+	resp, errDo := manager.HttpRequest(ctx, selected, upstreamReq)
+	if errDo != nil {
+		status := nativeStatusFromError(errDo)
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		latest := latestAuthSnapshot(manager, selected)
+		recordNativeIngressFailure(ctx, manager, latest, model, opts, status, nil, []byte(errDo.Error()), executionSeq)
+		return &nativeIngressAttempt{retry: true, err: errDo}, nil, nil
+	}
+	respHeaders := resp.Header.Clone()
+
+	if resp.StatusCode == http.StatusUnauthorized && !alreadyRefreshed {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, nativeIngressMaxErrorBytes))
+		_ = resp.Body.Close()
+		message := decodeNativeErrorBody(respHeaders, bodyBytes)
+		unauthErr := &coreauth.Error{HTTPStatus: resp.StatusCode, Message: message}
+		if refreshed, okRefresh := manager.RefreshAfterUnauthorized(ctx, selected, unauthErr, false, c.Request.Header); okRefresh && refreshed != nil {
+			return &nativeIngressAttempt{retry: true}, refreshed, nil
+		}
+		latest := latestAuthSnapshot(manager, selected)
+		recordNativeIngressFailure(ctx, manager, latest, model, opts, resp.StatusCode, respHeaders, bodyBytes, executionSeq)
+		return &nativeIngressAttempt{
+			status:  resp.StatusCode,
+			headers: respHeaders,
+			body:    bodyBytes,
+			retry:   shouldFailoverNativeStatus(resp.StatusCode),
+			err:     &coreauth.Error{HTTPStatus: resp.StatusCode, Message: message},
+		}, nil, nil
+	}
+
+	if shouldFailoverNativeStatus(resp.StatusCode) {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, nativeIngressMaxErrorBytes))
+		_ = resp.Body.Close()
+		message := decodeNativeErrorBody(respHeaders, bodyBytes)
+		latest := latestAuthSnapshot(manager, selected)
+		recordNativeIngressFailure(ctx, manager, latest, model, opts, resp.StatusCode, respHeaders, bodyBytes, executionSeq)
+		return &nativeIngressAttempt{
+			status:  resp.StatusCode,
+			headers: respHeaders,
+			body:    bodyBytes,
+			retry:   true,
+			err:     &coreauth.Error{HTTPStatus: resp.StatusCode, Message: message},
+		}, nil, nil
+	}
+
+	latest := latestAuthSnapshot(manager, selected)
+	recordNativeIngressSuccess(ctx, manager, latest, model, opts, resp.StatusCode, startedAt, executionSeq)
+	helps.RecordAPIResponseMetadata(ctx, cfg, resp.StatusCode, respHeaders)
+	return &nativeIngressAttempt{
+		status:  resp.StatusCode,
+		headers: respHeaders,
+		stream:  resp.Body,
+		sse:     strings.Contains(strings.ToLower(respHeaders.Get("Content-Type")), "text/event-stream") || strings.HasSuffix(path, ":streamGenerateContent"),
+	}, nil, nil
+}
+
+func shouldFailoverNativeStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	default:
+		return status >= 500 && status <= 599
+	}
+}
+
+func parseNativeRetryAfter(headers http.Header, now time.Time) *time.Duration {
+	if headers == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(headers.Get("Retry-After"))
+	if raw == "" {
+		return nil
+	}
+	if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {
+		delay := time.Duration(seconds) * time.Second
+		return &delay
+	}
+	if deadline, errParse := http.ParseTime(raw); errParse == nil {
+		delay := deadline.Sub(now)
+		if delay < 0 {
+			delay = 0
+		}
+		return &delay
+	}
+	return nil
+}
+
+func decodeNativeErrorBody(headers http.Header, raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(headers.Get("Content-Encoding")), "gzip") {
+		if reader, errGzip := gzip.NewReader(bytes.NewReader(raw)); errGzip == nil {
+			decompressed, _ := io.ReadAll(io.LimitReader(reader, nativeIngressMaxErrorBytes))
+			_ = reader.Close()
+			if len(decompressed) > 0 {
+				return string(decompressed)
+			}
+		}
+	}
+	return string(raw)
+}
+
+func recordNativeIngressSuccess(ctx context.Context, manager *coreauth.Manager, current *coreauth.Auth, model string, opts cliproxyexecutor.Options, status int, startedAt time.Time, executionSeq uint64) {
+	if manager == nil || current == nil {
+		return
+	}
+	manager.MarkResult(ctx, coreauth.Result{
+		AuthID:            current.ID,
+		Provider:          "antigravity",
+		Model:             model,
+		RouteModel:        model,
+		Success:           true,
+		CompletedResponse: true,
+		AccessToken:       coreauth.AntigravityAccessToken(current),
+		CredentialVersion: current.CredentialVersion,
+		RegistrationEpoch: current.RegistrationEpoch,
+		ExecutionSeq:      executionSeq,
+		StartedAt:         startedAt,
+		Options:           opts,
+	})
+}
+
+func recordNativeIngressFailure(ctx context.Context, manager *coreauth.Manager, current *coreauth.Auth, model string, opts cliproxyexecutor.Options, status int, headers http.Header, body []byte, executionSeq uint64) {
+	if manager == nil || current == nil {
+		return
+	}
+	retryAfter := parseNativeRetryAfter(headers, time.Now())
+	message := decodeNativeErrorBody(headers, body)
+	if len(message) > 4096 {
+		message = message[:4096]
+	}
+	errObj := &coreauth.Error{HTTPStatus: status, Message: message}
+	result := coreauth.Result{
+		AuthID:            current.ID,
+		Provider:          "antigravity",
+		Model:             model,
+		RouteModel:        model,
+		Success:           false,
+		CredentialScope:   status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden || status == http.StatusTooManyRequests,
+		AccessToken:       coreauth.AntigravityAccessToken(current),
+		RetryAfter:        retryAfter,
+		Error:             errObj,
+		CredentialVersion: current.CredentialVersion,
+		RegistrationEpoch: current.RegistrationEpoch,
+		ExecutionSeq:      executionSeq,
+		Options:           opts,
+	}
+	manager.MarkResult(ctx, result)
+}
+
+func writeNativeIngressAttempt(c *gin.Context, attempt *nativeIngressAttempt) {
+	if c == nil || attempt == nil {
+		return
+	}
+	headers := attempt.headers
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	dst := c.Writer.Header()
+	for key, values := range headers {
+		lower := strings.ToLower(key)
+		switch lower {
+		case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade":
+			continue
+		}
+		for _, value := range values {
+			dst.Add(key, value)
+		}
+	}
+	if attempt.accountID != "" {
+		dst.Set("X-Agy-Account-Id", attempt.accountID)
+	}
+	if attempt.profileID != "" {
+		dst.Set("X-Agy-Profile", attempt.profileID)
+	}
+	c.Status(attempt.status)
+	if flusher, ok := c.Writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if attempt.stream != nil {
+		buffer := make([]byte, 32*1024)
+		for {
+			n, errRead := attempt.stream.Read(buffer)
+			if n > 0 {
+				_, _ = c.Writer.Write(buffer[:n])
+				if flusher, ok := c.Writer.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				attempt.written += int64(n)
+			}
+			if errRead != nil {
+				if !errors.Is(errRead, io.EOF) && c.Request.Context().Err() == nil {
+					log.Debugf("antigravity ingress: response stream interrupted: %v", errRead)
+				}
+				break
+			}
+		}
+		return
+	}
+	if len(attempt.body) > 0 {
+		n, _ := c.Writer.Write(attempt.body)
+		attempt.written += int64(n)
+		if flusher, ok := c.Writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+}

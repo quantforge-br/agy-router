@@ -806,6 +806,14 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		entry["request_retry"] = requestRetry
 	}
 	if quota.v8 {
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			if profile, okProfile := antigravity.ParseClientProfile(auth.Metadata); okProfile && profile.Validate() == nil {
+				entry["client_profile"] = profile
+				entry["profile_missing"] = false
+			} else {
+				entry["profile_missing"] = true
+			}
+		}
 		// OAuth login entry the credential was signed in through; multi-entry plugins store it
 		// next to the provider, and the deprecated v0 route keeps its frozen response shape.
 		if oauthProvider := authOAuthProvider(auth); oauthProvider != "" {

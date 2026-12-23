@@ -23,7 +23,7 @@ func TestAntigravityConstantsAndURLBuilder(t *testing.T) {
 		t.Fatalf("expected callback port 51121, got %d", auth.AntigravityDefaultCallbackPort)
 	}
 
-	expectedDefaultURI := "http://localhost:51121/oauth-callback"
+	expectedDefaultURI := "http://localhost:51121/auth/callback"
 	if got := auth.AntigravityDefaultCallbackURI(); got != expectedDefaultURI {
 		t.Fatalf("expected default callback URI %q, got %q", expectedDefaultURI, got)
 	}

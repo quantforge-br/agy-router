@@ -43,7 +43,6 @@ func (probe CloudCodeProbeRequest) NewRequest(ctx context.Context, path, endpoin
 		}
 	case LoadCodeAssistPath:
 		doc.Set("metadata.ideType", "ANTIGRAVITY")
-		doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
 		if project := NormalizeQuotaProjectID(probe.ProjectID); project != "" {
 			doc.Set("cloudaicompanionProject", project)
 		}

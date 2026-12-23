@@ -19,6 +19,7 @@ services:
       - TZ=${TZ:-America/Sao_Paulo}
       - GIN_MODE=release
       - MANAGEMENT_PASSWORD=${MANAGEMENT_PASSWORD}
+      - AGY_INGRESS_KEY=${AGY_INGRESS_KEY}
       - APP_CONFIG_B64
     expose:
       - "8317"

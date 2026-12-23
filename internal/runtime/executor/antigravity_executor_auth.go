@@ -1576,6 +1576,7 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	if auth != nil {
 		authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(auth.Metadata))
 	}
+	authSvc.SetUserAgent(resolveUserAgent(auth, e.cfg))
 	projectID, paidTierID, errFetch := authSvc.FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)

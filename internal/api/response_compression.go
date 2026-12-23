@@ -28,6 +28,10 @@ func (s *Server) responseCompressionMiddleware() gin.HandlerFunc {
 
 func responseCompressionMiddleware(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Request != nil && c.Request.URL != nil && isAntigravityNativeIngressPath(c.Request.URL.Path) {
+			c.Next()
+			return
+		}
 		if cfg == nil || !cfg.EffectiveResponseCompression().IsEnabled() ||
 			strings.EqualFold(strings.TrimSpace(c.GetHeader("Upgrade")), "websocket") {
 			c.Next()

@@ -42,7 +42,7 @@ func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 	}()
 
 	client := &http.Client{Timeout: 500 * time.Millisecond}
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d/oauth-callback", port)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d/auth/callback", port)
 
 	wrongState, errWrongState := client.Get(baseURL + "?code=unused-code&state=other-state")
 	if errWrongState != nil {

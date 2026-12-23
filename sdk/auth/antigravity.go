@@ -51,6 +51,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	}
 
 	authSvc := antigravity.NewAntigravityAuth(cfg, nil)
+	authSvc.SetUserAgent(antigravity.DefaultCLIUserAgent())
 
 	state, err := misc.GenerateRandomState()
 	if err != nil {
@@ -68,7 +69,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	}
 	defer closeAntigravityCallbackServer(srv)
 
-	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", port)
+	redirectURI := fmt.Sprintf("http://localhost:%d%s", port, antigravity.CallbackPath)
 	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	if !opts.NoBrowser {
@@ -189,7 +190,7 @@ func startAntigravityCallbackServer(port int, expectedState string) (*http.Serve
 	resultCh := make(chan callbackResult, 1)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/oauth-callback", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(antigravity.CallbackPath, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		res := callbackResult{
 			Code:  strings.TrimSpace(q.Get("code")),
@@ -252,7 +253,7 @@ type AntigravityTokenResponse struct {
 
 // AntigravityDefaultCallbackURI returns the default loopback redirect URI for Antigravity OAuth.
 func AntigravityDefaultCallbackURI() string {
-	return fmt.Sprintf("http://localhost:%d/oauth-callback", AntigravityDefaultCallbackPort)
+	return fmt.Sprintf("http://localhost:%d%s", AntigravityDefaultCallbackPort, antigravity.CallbackPath)
 }
 
 // AntigravityAccountTrack returns the X-Aicode-Account-Track header value required
@@ -531,5 +532,10 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	}
 	record.Metadata["current_tier"] = project.CurrentTier
 	record.Metadata["region"] = project.Region
+	unified := strings.EqualFold(strings.TrimSpace(token.OAuthClient), antigravity.OAuthClientUnified) ||
+		antigravity.IsUnifiedOAuthMetadata(record.Metadata)
+	if _, _, errProfile := antigravity.EnsureClientProfileMetadata(record.Metadata, record.ID, email, unified, time.Now()); errProfile != nil {
+		return nil
+	}
 	return record
 }

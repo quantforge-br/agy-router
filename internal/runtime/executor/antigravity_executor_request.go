@@ -1865,8 +1865,12 @@ func resolveHost(base string) string {
 }
 
 func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	platform := ""
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		platform = cfgs[0].Antigravity.UserAgentPlatform
+	}
+	if ua := cliproxyauth.AntigravityUserAgentOverride(auth, platform); ua != "" {
+		return misc.AntigravityRequestUserAgent(ua)
 	}
 	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
 }

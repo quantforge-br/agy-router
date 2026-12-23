@@ -434,9 +434,8 @@ func configureAntigravityHTTP11Transport(transport *http.Transport) *http.Transp
 	} else {
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
-	// Native Antigravity sends no ALPN extension. With HTTP/2 disabled above,
-	// an empty NextProtos keeps the wire shape aligned while using HTTP/1.1.
-	transport.TLSClientConfig.NextProtos = nil
+	// Official agy offers ALPN http/1.1 on Cloud Code/AICode/OAuth hosts.
+	transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	return transport
 }
 

@@ -53,7 +53,7 @@ func TestAntigravityAuthURLAndExchangePKCES256(t *testing.T) {
 		t.Fatal("expected distinct PKCE verifiers across calls")
 	}
 
-	const redirectURI = "http://localhost:51121/oauth-callback"
+	const redirectURI = "http://localhost:51121/auth/callback"
 	const state = "state-pkce-123"
 
 	authSvc := NewAntigravityAuth(nil, nil)
@@ -96,9 +96,10 @@ func TestAntigravityAuthURLAndExchangePKCES256(t *testing.T) {
 		"https://www.googleapis.com/auth/cloud-platform",
 		"https://www.googleapis.com/auth/userinfo.email",
 		"https://www.googleapis.com/auth/userinfo.profile",
-		AICodeScope,
 		"https://www.googleapis.com/auth/cclog",
 		"https://www.googleapis.com/auth/experimentsandconfigs",
+		AICodeScope,
+		"openid",
 	}
 	if len(scopeSet) != len(wantScopes) {
 		t.Fatalf("scope count = %d (%v), want %d", len(scopeSet), scopeSet, len(wantScopes))
@@ -201,7 +202,7 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 	if got := q.Get("client_id"); got != UnifiedClientID {
 		t.Fatalf("client_id = %q, want %q", got, UnifiedClientID)
 	}
-	const wantDefaultRedirect = "http://localhost:51121/oauth-callback"
+	const wantDefaultRedirect = "http://localhost:51121/auth/callback"
 	if got := q.Get("redirect_uri"); got != wantDefaultRedirect {
 		t.Fatalf("redirect_uri = %q, want %q", got, wantDefaultRedirect)
 	}

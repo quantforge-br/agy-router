@@ -93,6 +93,11 @@ func (s *Service) Run(ctx context.Context) error {
 		if errLoad := s.coreManager.Load(ctx); errLoad != nil {
 			log.Warnf("failed to load auth store: %v", errLoad)
 		}
+		if updatedProfiles, _, errProfiles := s.coreManager.BackfillAntigravityProfiles(ctx); errProfiles != nil {
+			log.Warnf("failed to backfill antigravity client profiles: %v", errProfiles)
+		} else if updatedProfiles > 0 {
+			log.Infof("backfilled %d antigravity client profile(s)", updatedProfiles)
+		}
 		s.registerConfigAPIKeyAuths(coreauth.WithSkipPersist(ctx), cfg)
 		if cfg != nil && cfg.SaveCooldownStatus {
 			if errRestoreCooldown := s.coreManager.RestoreCooldownStates(ctx); errRestoreCooldown != nil {

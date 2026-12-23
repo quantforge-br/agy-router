@@ -632,8 +632,8 @@ func TestGetStaticModelDefinitions_V8ReturnsAntigravityCandidatesWhenStaticCatal
 	if _, errRefresh := registry.RefreshModelCatalogsWithPolicy(context.Background(), sources, false); errRefresh != nil {
 		t.Fatalf("refresh empty antigravity catalog: %v", errRefresh)
 	}
-	if got := registry.GetStaticModelDefinitionsByChannel("antigravity"); len(got) != 0 {
-		t.Fatalf("expected empty static antigravity catalog, got %d models", len(got))
+	if got := registry.GetStaticModelDefinitionsByChannel("antigravity"); len(got) == 0 {
+		t.Fatal("expected built-in antigravity catalog entries")
 	}
 
 	reg := registry.GetGlobalRegistry()
@@ -666,8 +666,14 @@ func TestGetStaticModelDefinitions_V8ReturnsAntigravityCandidatesWhenStaticCatal
 	if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &body); errUnmarshal != nil {
 		t.Fatalf("unmarshal: %v", errUnmarshal)
 	}
-	if len(body.Models) != 2 || body.Models[0].ID != "gemini-4-hydrogen-low" || body.Models[1].ID != "gemini-4-hydrogen-sonar" {
-		t.Fatalf("models = %+v, want [gemini-4-hydrogen-low gemini-4-hydrogen-sonar]", body.Models)
+	bodyIDs := make(map[string]struct{}, len(body.Models))
+	for _, model := range body.Models {
+		bodyIDs[model.ID] = struct{}{}
+	}
+	for _, wantID := range []string{"gemini-4-hydrogen-low", "gemini-4-hydrogen-sonar"} {
+		if _, ok := bodyIDs[wantID]; !ok {
+			t.Fatalf("models missing candidate %s", wantID)
+		}
 	}
 
 	// Even when routable models carry an alias/prefix, v8 must return native candidates rather than falling back to post-alias registry models.
@@ -692,8 +698,17 @@ func TestGetStaticModelDefinitions_V8ReturnsAntigravityCandidatesWhenStaticCatal
 	if errUnmarshal := json.Unmarshal(recAliased.Body.Bytes(), &aliasedBody); errUnmarshal != nil {
 		t.Fatalf("unmarshal aliased: %v", errUnmarshal)
 	}
-	if len(aliasedBody.Models) != 1 || aliasedBody.Models[0].ID != "gemini-4-hydrogen-low" {
-		t.Fatalf("aliased empty-static models = %+v, want [gemini-4-hydrogen-low]", aliasedBody.Models)
+	foundAliasedCandidate := false
+	for _, model := range aliasedBody.Models {
+		if model.ID == "gemini-4-hydrogen-low" {
+			foundAliasedCandidate = true
+		}
+		if model.ID == "corp/custom-alias" {
+			t.Fatalf("aliased model leaked into native static candidates: %+v", aliasedBody.Models)
+		}
+	}
+	if !foundAliasedCandidate {
+		t.Fatalf("aliased static models missing gemini-4-hydrogen-low: %+v", aliasedBody.Models)
 	}
 }
 

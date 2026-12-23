@@ -2145,7 +2145,7 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 	} else {
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
-	transport.TLSClientConfig.NextProtos = nil
+	transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	client.Transport = transport
 	return client, transport.CloseIdleConnections, nil
 }
@@ -2759,7 +2759,8 @@ func parseAntigravityModelCapabilityHints(body []byte) (antigravityModelCapabili
 
 func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
 	explicitWS := resolvedAntigravityExplicitThinkingWebSearch(hints)
-	if len(models) == 0 || (len(hints.WebSearchModelIDs) == 0 && len(hints.modelThinkingLevels) == 0 && len(explicitWS) == 0) {
+	groupWebSearch := resolvedAntigravityThinkingGroupWebSearch(hints)
+	if len(models) == 0 || (len(hints.WebSearchModelIDs) == 0 && len(hints.modelThinkingLevels) == 0 && len(explicitWS) == 0 && len(groupWebSearch) == 0) {
 		return models
 	}
 
@@ -2777,6 +2778,16 @@ func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigra
 		}
 		if hasExplicit {
 			ws := explicit
+			model.SupportsWebSearch = ws
+			if model.NativeCapabilities != nil {
+				caps := *model.NativeCapabilities
+				caps.WebSearch = &ws
+				model.NativeCapabilities = &caps
+			} else {
+				model.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &ws}
+			}
+		} else if inherited, listed := groupWebSearch[modelID]; listed {
+			ws := inherited
 			model.SupportsWebSearch = ws
 			if model.NativeCapabilities != nil {
 				caps := *model.NativeCapabilities
@@ -2881,21 +2892,49 @@ func cloneAntigravityModelInfos(models []*ModelInfo) []*ModelInfo {
 
 // addAntigravityCatalogModelInfos publishes only descriptors from the live, authorized catalog.
 func addAntigravityCatalogModelInfos(models []*ModelInfo, hints antigravityModelCapabilityHints, excluded []string, business bool) []*ModelInfo {
-	known := make(map[string]struct{}, len(models))
+	known := make(map[string]*ModelInfo, len(models))
 	for _, model := range models {
 		if model != nil {
-			known[normalizeAntigravityFetchedModelID(model.ID)] = struct{}{}
+			known[normalizeAntigravityFetchedModelID(model.ID)] = model
 		}
 	}
 	groupWebSearch := resolvedAntigravityThinkingGroupWebSearch(hints)
 	for _, id := range slices.Sorted(maps.Keys(hints.catalogModels)) {
-		if _, ok := known[id]; ok {
-			continue
-		}
 		if _, allowed := hints.ModelIDs[id]; !allowed {
 			continue
 		}
 		if _, denied := hints.unavailableModelIDs[id]; denied || coreauth.AntigravityModelExcluded(id, excluded) {
+			continue
+		}
+		desc := hints.catalogModels[id]
+		if existing, ok := known[id]; ok && existing != nil {
+			// Live descriptor metadata replaces the built-in fallback metadata
+			// without clobbering curated static definitions.
+			if strings.EqualFold(strings.TrimSpace(existing.DisplayName), strings.TrimSpace(existing.ID)) {
+				if strings.TrimSpace(desc.DisplayName) != "" {
+					existing.DisplayName = desc.DisplayName
+				}
+				if strings.TrimSpace(desc.Description) != "" {
+					existing.Description = desc.Description
+				}
+				if desc.InputTokenLimit > 0 {
+					existing.ContextLength = desc.InputTokenLimit
+					existing.InputTokenLimit = desc.InputTokenLimit
+				}
+				if desc.OutputTokenLimit > 0 {
+					existing.MaxCompletionTokens = desc.OutputTokenLimit
+					existing.OutputTokenLimit = desc.OutputTokenLimit
+				}
+				if len(desc.InputModalities) > 0 {
+					existing.SupportedInputModalities = slices.Clone(desc.InputModalities)
+				}
+				if len(desc.OutputModalities) > 0 {
+					existing.SupportedOutputModalities = slices.Clone(desc.OutputModalities)
+				}
+				if len(desc.ThinkingLevels) > 0 {
+					existing.Thinking = &registry.ThinkingSupport{Levels: slices.Clone(desc.ThinkingLevels)}
+				}
+			}
 			continue
 		}
 		switch id {
@@ -2905,7 +2944,6 @@ func addAntigravityCatalogModelInfos(models []*ModelInfo, hints antigravityModel
 				continue
 			}
 		}
-		desc := hints.catalogModels[id]
 		model := &ModelInfo{ID: id, Name: id, Object: "model", Type: "antigravity", OwnedBy: "antigravity", DisplayName: desc.DisplayName, Description: desc.Description,
 			ContextLength: desc.InputTokenLimit, MaxCompletionTokens: desc.OutputTokenLimit,
 			SupportedInputModalities: slices.Clone(desc.InputModalities), SupportedOutputModalities: slices.Clone(desc.OutputModalities)}

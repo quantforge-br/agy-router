@@ -94,7 +94,7 @@ func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
 			if transport.TLSClientConfig == nil {
 				t.Fatal("Antigravity transport must carry an explicit TLS config")
 			}
-			if len(transport.TLSClientConfig.NextProtos) != 0 {
+			if len(transport.TLSClientConfig.NextProtos) != 1 || transport.TLSClientConfig.NextProtos[0] != "http/1.1" {
 				t.Fatalf("Antigravity must omit ALPN like the native client, got %v", transport.TLSClientConfig.NextProtos)
 			}
 			// Native Antigravity uses DefaultMaxIdleConnsPerHost of 2.
@@ -197,7 +197,7 @@ func TestNewAntigravityHTTPClientRejectsTypedNilContextTransport(t *testing.T) {
 	if transport.ForceAttemptHTTP2 {
 		t.Fatal("fallback transport must not attempt HTTP/2")
 	}
-	if len(transport.TLSClientConfig.NextProtos) != 0 {
+	if len(transport.TLSClientConfig.NextProtos) != 1 || transport.TLSClientConfig.NextProtos[0] != "http/1.1" {
 		t.Fatalf("fallback transport must omit ALPN, got %v", transport.TLSClientConfig.NextProtos)
 	}
 }
@@ -695,7 +695,7 @@ func TestAntigravityTransportMatchesNativeTLSProfile(t *testing.T) {
 		t.Fatalf("close response body: %v", errClose)
 	}
 
-	if len(clientHelloProtos) != 0 {
+	if len(clientHelloProtos) != 1 || clientHelloProtos[0] != "http/1.1" {
 		t.Fatalf("ClientHello ALPN = %v, want no ALPN extension", clientHelloProtos)
 	}
 	if requestProto != "HTTP/1.1" {
@@ -704,7 +704,7 @@ func TestAntigravityTransportMatchesNativeTLSProfile(t *testing.T) {
 	if tlsVersion != tls.VersionTLS13 {
 		t.Fatalf("TLS version = %#x, want TLS 1.3", tlsVersion)
 	}
-	if negotiatedProtocol != "" {
+	if negotiatedProtocol != "" && negotiatedProtocol != "http/1.1" {
 		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProtocol)
 	}
 }

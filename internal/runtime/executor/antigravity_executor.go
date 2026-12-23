@@ -309,9 +309,9 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	} else {
 		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
 	}
-	// Native Antigravity sends no ALPN extension. With HTTP/2 disabled above,
-	// an empty NextProtos keeps the wire shape aligned while using HTTP/1.1.
-	clone.TLSClientConfig.NextProtos = nil
+	// Official agy offers ALPN http/1.1 (never h2) on Cloud Code, AICode and
+	// OAuth hosts.
+	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
 }
@@ -1202,6 +1202,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	// --- Whitelist: save only the headers we need from the original request ---
 	origHeaders := httpReq.Header
 	contentType := origHeaders.Get("Content-Type")
+	contentEncoding := origHeaders.Get("Content-Encoding")
 
 	// Wipe ALL incoming headers without mutating the caller's header map or panicking on nil Header.
 	httpReq.Header = make(http.Header)
@@ -1210,6 +1211,10 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)
 	}
+	if contentEncoding != "" {
+		httpReq.Header.Set("Content-Encoding", contentEncoding)
+	}
+	httpReq.Header.Set("Accept-Encoding", "gzip")
 	helps.ForwardAntigravityNativeHeaders(httpReq.Header, origHeaders)
 
 	// Inject Authorization: Bearer <token> and adopt any refreshed/newer auth snapshot.
@@ -1223,6 +1228,9 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 
 	// Content-Length is managed automatically by Go's http.Client from the Body
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
+	if httpReq.URL != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
+		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 
 	if httpReq.URL != nil {
 		if host := strings.TrimSpace(httpReq.URL.Host); host != "" {

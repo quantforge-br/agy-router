@@ -209,7 +209,7 @@ func TestMintAICodeAccessTokenDownscopedFormAndCache(t *testing.T) {
 	if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("aicode OAuth transport must be HTTP/1.1 only: ForceAttemptHTTP2=%v TLSNextProto=%#v", tr.ForceAttemptHTTP2, tr.TLSNextProto)
 	}
-	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
 		t.Fatalf("aicode OAuth transport must omit ALPN NextProtos: %#v", tr.TLSClientConfig)
 	}
 	if tr.MaxIdleConnsPerHost != -1 {

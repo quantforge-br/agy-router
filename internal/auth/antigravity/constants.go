@@ -12,6 +12,7 @@ const (
 	ClientID     = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 	ClientSecret = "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"
 	CallbackPort = 51121
+	CallbackPath = "/auth/callback"
 
 	// Unified OAuth client credentials used by Antigravity CLI 1.6.1+ (Unified / Enterprise / Workspace).
 	UnifiedClientID     = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
@@ -124,15 +125,16 @@ var Scopes = []string{
 	"https://www.googleapis.com/auth/cloud-platform",
 	"https://www.googleapis.com/auth/userinfo.email",
 	"https://www.googleapis.com/auth/userinfo.profile",
-	AICodeScope,
 	"https://www.googleapis.com/auth/cclog",
 	"https://www.googleapis.com/auth/experimentsandconfigs",
+	AICodeScope,
+	"openid",
 }
 
 // OAuth2 endpoints for Google authentication
 const (
 	TokenEndpoint    = "https://oauth2.googleapis.com/token"
-	AuthEndpoint     = "https://accounts.google.com/o/oauth2/v2/auth"
+	AuthEndpoint     = "https://accounts.google.com/o/oauth2/auth"
 	UserInfoEndpoint = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
 )
 

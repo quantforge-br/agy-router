@@ -998,6 +998,9 @@ func AntigravityUserAgentOverride(auth *Auth, platform string) string {
 		if ua != "" {
 			return misc.AntigravityRequestUserAgent(ua)
 		}
+		if profileUA, ok := antigravity.ClientProfileUserAgent(auth.Metadata); ok {
+			return profileUA
+		}
 	}
 	if platform != "" {
 		return misc.AntigravityUserAgentForPlatform(platform)
