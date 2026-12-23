@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -950,5 +951,249 @@ func TestNativeIngressOptionsRequiresKeyThroughCORS(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("OPTIONS with valid key status=%d, want 204", resp.StatusCode)
+	}
+}
+
+func TestNativeIngressResponseEncodingHonorsCallerAcceptEncoding(t *testing.T) {
+	const upstreamPayload = `{"response":{"candidates":[{"content":{"parts":[{"text":"pong"}]}}]}}`
+	var upstreamAccept atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamAccept.Store(r.Header.Get("Accept-Encoding"))
+		var compressed bytes.Buffer
+		zw := gzip.NewWriter(&compressed)
+		_, _ = zw.Write([]byte(upstreamPayload))
+		_ = zw.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", compressed.Len()))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(compressed.Bytes())
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-gzip", "token-gzip", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	doRequest := func(acceptEncoding string) (*http.Response, []byte) {
+		t.Helper()
+		req, errReq := http.NewRequest(http.MethodPost, router.URL+"/v1internal:generateContent", strings.NewReader(`{}`))
+		if errReq != nil {
+			t.Fatal(errReq)
+		}
+		req.Header.Set("X-Agy-Ingress-Key", "ingress-secret")
+		req.Header.Set("Content-Type", "application/json")
+		if acceptEncoding != "" {
+			req.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		resp, errDo := client.Do(req)
+		if errDo != nil {
+			t.Fatalf("Do: %v", errDo)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if got := upstreamAccept.Load(); got != "gzip" {
+			t.Fatalf("upstream Accept-Encoding=%q, want gzip", got)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		return resp, body
+	}
+
+	for _, accept := range []string{"", "identity"} {
+		resp, body := doRequest(accept)
+		if got := resp.Header.Get("Content-Encoding"); got != "" {
+			t.Fatalf("accept=%q Content-Encoding=%q, want empty", accept, got)
+		}
+		if string(body) != upstreamPayload {
+			t.Fatalf("accept=%q body=%q, want decoded payload", accept, body)
+		}
+	}
+	resp, body := doRequest("gzip")
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("accept=gzip Content-Encoding=%q, want gzip", got)
+	}
+	reader, errGzip := gzip.NewReader(bytes.NewReader(body))
+	if errGzip != nil {
+		t.Fatalf("response is not valid gzip: %v", errGzip)
+	}
+	decoded, _ := io.ReadAll(reader)
+	_ = reader.Close()
+	if string(decoded) != upstreamPayload {
+		t.Fatalf("accept=gzip decoded body=%q", decoded)
+	}
+}
+
+func TestNativeIngressConcurrencyCapReturns503(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	cfg.Ingress.MaxConcurrent = 1
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-cap", "token-cap", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	firstDone := make(chan int, 1)
+	go func() {
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"Content-Type":      "application/json",
+		})
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		firstDone <- resp.StatusCode
+	}()
+	<-started
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{
+		"X-Agy-Ingress-Key": "ingress-secret",
+		"Content-Type":      "application/json",
+	})
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("second request status=%d body=%s, want 503", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("capacity rejection missing Retry-After")
+	}
+	close(release)
+	if status := <-firstDone; status != http.StatusOK {
+		t.Fatalf("first request status=%d", status)
+	}
+	// Once the in-flight request finishes, capacity is released for a new call.
+	resp = doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{
+		"X-Agy-Ingress-Key": "ingress-secret",
+		"Content-Type":      "application/json",
+	})
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("post-release status=%d, want 200", resp.StatusCode)
+	}
+}
+
+func TestNativeIngressMapsMiddlewareMaxBytesErrorTo413(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("oversized request reached upstream")
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	cfg.MaxRequestBodyBytes = 8
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-413", "token-413", antigravity.OAuthClientUnified))
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	server := &Server{
+		engine:   engine,
+		cfg:      cfg,
+		handlers: handlers.NewBaseAPIHandlers(effectiveSDKConfig(cfg), manager),
+	}
+	engine.Use(server.maxRequestBodyBytesMiddleware())
+	engine.NoRoute(server.pluginManagementNoRoute)
+	router := httptest.NewServer(engine)
+	defer router.Close()
+
+	// Unknown Content-Length forces the middleware's MaxBytesReader rather than
+	// its early Content-Length rejection, exercising the handler's error mapping.
+	req, errReq := http.NewRequest(http.MethodPost, router.URL+"/v1internal:generateContent", io.NopCloser(strings.NewReader(strings.Repeat("a", 32))))
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	req.ContentLength = -1
+	req.Header.Set("X-Agy-Ingress-Key", "ingress-secret")
+	req.Header.Set("Content-Type", "application/json")
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatal(errDo)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d body=%s, want 413", resp.StatusCode, body)
+	}
+}
+
+func TestNativeIngressFallbackSkipsVerifiedCatalogWithoutRequestedModel(t *testing.T) {
+	var mu sync.Mutex
+	var tokens []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		mu.Lock()
+		tokens = append(tokens, token)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg,
+		ingressTestAuth(t, "auth-catalog-a", "token-catalog-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "auth-catalog-b", "token-catalog-b", antigravity.OAuthClientUnified),
+	)
+	registry.GetGlobalRegistry().UnregisterClient("auth-catalog-a")
+	registry.GetGlobalRegistry().RegisterClient("auth-catalog-a", "antigravity", []*registry.ModelInfo{{ID: "gemini-4-carbon-high"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("auth-catalog-a") })
+	authA, okAuth := manager.GetByID("auth-catalog-a")
+	if !okAuth || authA == nil {
+		t.Fatal("auth-catalog-a missing")
+	}
+	if !manager.StoreAntigravityModelCatalog(context.Background(), authA, map[string]string{"gemini-4-carbon-high": "MODEL_M660"}, nil, nil) {
+		t.Fatal("StoreAntigravityModelCatalog(auth-catalog-a) = false")
+	}
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	headers := map[string]string{"X-Agy-Ingress-Key": "ingress-secret", "Content-Type": "application/json"}
+	payload := []byte(`{"model":"gemini-4-argon-high","request":{"labels":{"cascade_id":"catalog-c"},"sessionId":"sess-c"}}`)
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", payload, headers)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mixed pool status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("X-Agy-Account-Id") != "auth-catalog-b" {
+		t.Fatalf("selected account=%q, want auth-catalog-b with unknown catalog", resp.Header.Get("X-Agy-Account-Id"))
+	}
+	mu.Lock()
+	seen := append([]string(nil), tokens...)
+	mu.Unlock()
+	if len(seen) != 1 || seen[0] != "token-catalog-b" {
+		t.Fatalf("upstream tokens=%v, want [token-catalog-b]", seen)
+	}
+
+	// When the only account has a verified catalog excluding the model, fail
+	// locally instead of sending an avoidable upstream request.
+	managerOnlyA := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-catalog-only", "token-only", antigravity.OAuthClientUnified))
+	onlyA, _ := managerOnlyA.GetByID("auth-catalog-only")
+	if !managerOnlyA.StoreAntigravityModelCatalog(context.Background(), onlyA, map[string]string{"gemini-4-carbon-high": "MODEL_M660"}, nil, nil) {
+		t.Fatal("StoreAntigravityModelCatalog(auth-catalog-only) = false")
+	}
+	registry.GetGlobalRegistry().UnregisterClient("auth-catalog-only")
+	registry.GetGlobalRegistry().RegisterClient("auth-catalog-only", "antigravity", []*registry.ModelInfo{{ID: "gemini-4-carbon-high"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("auth-catalog-only") })
+	routerOnlyA := newIngressTestServer(t, cfg, managerOnlyA, upstream.URL, nil)
+	defer routerOnlyA.Close()
+	resp = doIngressRequest(t, routerOnlyA.URL, http.MethodPost, "/v1internal:generateContent", payload, headers)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("only incapable verified account status=%d body=%s, want 404", resp.StatusCode, body)
+	}
+	mu.Lock()
+	seenAfter := len(tokens)
+	mu.Unlock()
+	if seenAfter != 1 {
+		t.Fatalf("incapable account reached upstream: tokens=%v", tokens)
 	}
 }

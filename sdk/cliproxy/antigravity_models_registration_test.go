@@ -133,6 +133,57 @@ func TestAntigravityDynamicRegistrationExclusions(t *testing.T) {
 	}
 }
 
+func TestAntigravityBuiltinsRequireVerifiedCatalogHints(t *testing.T) {
+	svc := &Service{cfg: &config.Config{}}
+	auth := &coreauth.Auth{ID: "ag-builtin-scope", Provider: "antigravity"}
+	unverifiedBuiltins := []string{
+		"gemini-4-argon-high",
+		"gemini-4-carbon-low",
+		"gemini-4-carbon-medium",
+		"gemini-4-neon-low",
+		"gemini-4-neon-medium",
+		"gemini-4-neon-high",
+	}
+	for _, tc := range []struct {
+		name  string
+		hints antigravityModelCapabilityHints
+		want  []string
+	}{
+		{name: "empty verified catalog", hints: antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{}}},
+		{name: "restricted verified catalog", hints: antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-4-carbon-high": {}}}, want: []string{"gemini-4-carbon-high"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			models := svc.antigravityModelsForHints(auth, tc.hints)
+			present := make(map[string]bool, len(models))
+			for _, model := range models {
+				if model == nil {
+					continue
+				}
+				present[model.ID] = true
+				for _, builtin := range unverifiedBuiltins {
+					if model.ID == builtin && (len(tc.want) == 0 || builtin != tc.want[0]) {
+						t.Fatalf("%s advertised unverified builtin %s", tc.name, model.ID)
+					}
+				}
+			}
+			if len(tc.want) == 0 {
+				if len(present) != 0 {
+					t.Fatalf("%s advertised %v, want no routable models", tc.name, present)
+				}
+				return
+			}
+			if !present[tc.want[0]] {
+				t.Fatalf("%s advertised %v, missing verified model %s", tc.name, present, tc.want[0])
+			}
+			for id := range present {
+				if id != tc.want[0] && id != "gemini-4-carbon" {
+					t.Fatalf("%s advertised unexpected model %s", tc.name, id)
+				}
+			}
+		})
+	}
+}
+
 func TestAntigravityDynamicRegistrationBatches(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)

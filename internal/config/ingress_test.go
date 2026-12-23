@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIngressConfigParseAndEnvironmentResolution(t *testing.T) {
@@ -84,7 +85,7 @@ func TestIngressSectionSurvivesV8MigrationAndValidation(t *testing.T) {
 	if errWrite := os.WriteFile(keyFile, []byte("file-key\n"), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
-	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Custom-Ingress\n  key-file: " + keyFile + "\n  pool: [auth-a]\n")
+	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Custom-Ingress\n  key-file: " + keyFile + "\n  pool: [auth-a]\n  max-body-bytes: 1048576\n  max-concurrent: 2\n")
 	if errValidate := ValidateV8Config(raw); errValidate != nil {
 		t.Fatalf("ValidateV8Config: %v", errValidate)
 	}
@@ -102,8 +103,58 @@ func TestIngressSectionSurvivesV8MigrationAndValidation(t *testing.T) {
 	if !cfg.Ingress.IsEnabled() || cfg.Ingress.Header != "X-Custom-Ingress" || cfg.Ingress.KeyFile != keyFile {
 		t.Fatalf("ingress lost after parse: %+v", cfg.Ingress)
 	}
+	if cfg.Ingress.MaxBodyBytes != 1048576 || cfg.Ingress.MaxConcurrent != 2 {
+		t.Fatalf("ingress limits lost after parse: %+v", cfg.Ingress)
+	}
 	invalid := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  unknown-field: true\n")
 	if errValidate := ValidateV8Config(invalid); errValidate == nil {
 		t.Fatal("ValidateV8Config accepted unknown ingress field")
+	}
+}
+
+func TestEffectiveIngressKeyCachesAndReloadsChangedKeyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ingress.key")
+	if errWrite := os.WriteFile(path, []byte("first-key\n"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	cfg := &Config{}
+	cfg.Ingress.KeyFile = path
+	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "first-key" {
+		t.Fatalf("EffectiveIngressKey = %q, %v", got, errGet)
+	}
+	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "first-key" {
+		t.Fatalf("cached EffectiveIngressKey = %q, %v", got, errGet)
+	}
+
+	if errWrite := os.WriteFile(path, []byte("rotated-key-two\n"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "rotated-key-two" {
+		t.Fatalf("reloaded EffectiveIngressKey = %q, %v", got, errGet)
+	}
+
+	// Same size with a newer mtime must also reload.
+	if errWrite := os.WriteFile(path, []byte("rotated-key-3!!\n"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	future := time.Now().Add(5 * time.Second)
+	if errChtimes := os.Chtimes(path, future, future); errChtimes != nil {
+		t.Fatal(errChtimes)
+	}
+	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "rotated-key-3!!" {
+		t.Fatalf("mtime reload EffectiveIngressKey = %q, %v", got, errGet)
+	}
+
+	if errRemove := os.Remove(path); errRemove != nil {
+		t.Fatal(errRemove)
+	}
+	if _, errGet := cfg.EffectiveIngressKey(); errGet == nil {
+		t.Fatal("removed key-file must fail closed instead of serving cached key")
+	}
+	if errWrite := os.WriteFile(path, []byte("after-failure\n"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "after-failure" {
+		t.Fatalf("post-failure EffectiveIngressKey = %q, %v", got, errGet)
 	}
 }

@@ -5,14 +5,17 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1203,6 +1206,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	origHeaders := httpReq.Header
 	contentType := origHeaders.Get("Content-Type")
 	contentEncoding := origHeaders.Get("Content-Encoding")
+	callerAcceptsGzip := headerAcceptsGzip(origHeaders.Values("Accept-Encoding"))
 
 	// Wipe ALL incoming headers without mutating the caller's header map or panicking on nil Header.
 	httpReq.Header = make(http.Header)
@@ -1254,7 +1258,116 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpClient = helps.WithAntigravityHTTPClientTrace(httptransport.Decorate(ctx, httpClient), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
-	return httpClient.Do(httpReq)
+	resp, errDo := httpClient.Do(httpReq)
+	if errDo != nil {
+		return nil, errDo
+	}
+	// The Antigravity wire contract always asks upstream for gzip. Callers that
+	// did not accept gzip (the default for SDK and ingress pass-through clients)
+	// must receive an identity body instead of an unexpected compressed stream.
+	if !callerAcceptsGzip && isGzipResponse(resp) {
+		gzipReader, errGzip := gzip.NewReader(resp.Body)
+		if errGzip != nil {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("antigravity executor: decompress gzip response: %w", errGzip)
+		}
+		resp.Body = &gzipResponseBody{reader: gzipReader, body: resp.Body}
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+		resp.Uncompressed = true
+	}
+	return resp, nil
+}
+
+type gzipResponseBody struct {
+	reader *gzip.Reader
+	body   io.ReadCloser
+}
+
+func (b *gzipResponseBody) Read(p []byte) (int, error) {
+	if b == nil || b.reader == nil {
+		return 0, io.EOF
+	}
+	return b.reader.Read(p)
+}
+
+func (b *gzipResponseBody) Close() error {
+	if b == nil {
+		return nil
+	}
+	var errReader error
+	if b.reader != nil {
+		errReader = b.reader.Close()
+	}
+	var errBody error
+	if b.body != nil {
+		errBody = b.body.Close()
+	}
+	if errReader != nil {
+		return errReader
+	}
+	return errBody
+}
+
+func isGzipResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	values := resp.Header.Values("Content-Encoding")
+	if len(values) == 0 {
+		return false
+	}
+	parts := make([]string, 0, 1)
+	for _, raw := range values {
+		for _, token := range strings.Split(raw, ",") {
+			if trimmed := strings.ToLower(strings.TrimSpace(token)); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	return len(parts) == 1 && parts[0] == "gzip"
+}
+
+// headerAcceptsGzip reports whether the downstream request explicitly allows
+// gzip. A missing header means identity: Go transports would normally add and
+// transparently decode gzip themselves, which the explicit upstream header
+// disables.
+func headerAcceptsGzip(values []string) bool {
+	if len(values) == 0 {
+		return false
+	}
+	qualities := make(map[string]float64)
+	for _, raw := range values {
+		for _, token := range strings.Split(raw, ",") {
+			parts := strings.Split(token, ";")
+			name := strings.ToLower(strings.TrimSpace(parts[0]))
+			if name == "" {
+				continue
+			}
+			quality := 1.0
+			for _, parameter := range parts[1:] {
+				key, value, ok := strings.Cut(parameter, "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+					continue
+				}
+				parsed, errParse := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if errParse != nil || parsed < 0 || parsed > 1 {
+					quality = 0
+				} else {
+					quality = parsed
+				}
+			}
+			qualities[name] = quality
+		}
+	}
+	if quality, ok := qualities["gzip"]; ok {
+		return quality > 0
+	}
+	if quality, ok := qualities["*"]; ok {
+		return quality > 0
+	}
+	return false
 }
 
 func installAntigravityHTTPRequestRedirectPolicy(client *http.Client, attrs map[string]string) {

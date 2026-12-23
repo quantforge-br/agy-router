@@ -4,11 +4,18 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 )
 
 const (
 	// DefaultIngressHeader is the default ingress authentication header.
 	DefaultIngressHeader = "X-Agy-Ingress-Key"
+	// DefaultIngressMaxBodyBytes is the default decoded/raw request body cap.
+	DefaultIngressMaxBodyBytes int64 = 64 << 20
+	// DefaultIngressMaxConcurrent caps in-flight native ingress requests. Each
+	// request can transiently hold raw, decoded and recompressed bodies, so the
+	// cap keeps the worst-case memory footprint bounded (4 * ~192 MiB).
+	DefaultIngressMaxConcurrent = 4
 	// IngressKeyEnv and IngressKeyFileEnv override the configured ingress key.
 	IngressKeyEnv     = "AGY_INGRESS_KEY"
 	IngressKeyFileEnv = "AGY_INGRESS_KEY_FILE"
@@ -27,6 +34,10 @@ type IngressConfig struct {
 	KeyFile string `yaml:"key-file,omitempty" json:"key-file,omitempty"`
 	// Pool optionally restricts ingress selection to these auth IDs or file names.
 	Pool []string `yaml:"pool,omitempty" json:"pool,omitempty"`
+	// MaxBodyBytes caps raw and decoded request bodies (default 64 MiB).
+	MaxBodyBytes int64 `yaml:"max-body-bytes,omitempty" json:"max-body-bytes,omitempty"`
+	// MaxConcurrent caps simultaneous native ingress requests (default 4).
+	MaxConcurrent int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
 }
 
 // IsEnabled reports whether the native ingress is enabled (default true).
@@ -82,15 +93,50 @@ func (c *Config) EffectiveIngressKey() (string, error) {
 }
 
 func readIngressKeyFile(path string) (string, error) {
+	info, errStat := os.Stat(path)
+	if errStat != nil {
+		ingressKeyFileCache.delete(path)
+		return "", fmt.Errorf("read %s: %w", path, errStat)
+	}
+	ingressKeyFileCache.mu.Lock()
+	defer ingressKeyFileCache.mu.Unlock()
+	if entry, ok := ingressKeyFileCache.entries[path]; ok && entry.info != nil &&
+		os.SameFile(entry.info, info) && entry.info.ModTime().Equal(info.ModTime()) && entry.info.Size() == info.Size() {
+		return entry.key, nil
+	}
 	raw, errRead := os.ReadFile(path)
 	if errRead != nil {
+		delete(ingressKeyFileCache.entries, path)
 		return "", fmt.Errorf("read %s: %w", path, errRead)
 	}
 	key := strings.TrimSpace(string(raw))
 	if key == "" {
+		delete(ingressKeyFileCache.entries, path)
 		return "", fmt.Errorf("key file %s is empty", path)
 	}
+	if ingressKeyFileCache.entries == nil {
+		ingressKeyFileCache.entries = make(map[string]ingressKeyFileCacheEntry)
+	}
+	ingressKeyFileCache.entries[path] = ingressKeyFileCacheEntry{info: info, key: key}
 	return key, nil
+}
+
+type ingressKeyFileCacheEntry struct {
+	info os.FileInfo
+	key  string
+}
+
+type ingressKeyFileCacheStore struct {
+	mu      sync.Mutex
+	entries map[string]ingressKeyFileCacheEntry
+}
+
+var ingressKeyFileCache ingressKeyFileCacheStore
+
+func (c *ingressKeyFileCacheStore) delete(path string) {
+	c.mu.Lock()
+	delete(c.entries, path)
+	c.mu.Unlock()
 }
 
 // IngressPool returns the trimmed configured pool entries.
@@ -105,4 +151,20 @@ func (c *Config) IngressPool() []string {
 		}
 	}
 	return out
+}
+
+// EffectiveIngressMaxBodyBytes returns the configured native ingress body cap.
+func (c *Config) EffectiveIngressMaxBodyBytes() int64 {
+	if c != nil && c.Ingress.MaxBodyBytes > 0 {
+		return c.Ingress.MaxBodyBytes
+	}
+	return DefaultIngressMaxBodyBytes
+}
+
+// EffectiveIngressMaxConcurrent returns the configured native ingress concurrency cap.
+func (c *Config) EffectiveIngressMaxConcurrent() int {
+	if c != nil && c.Ingress.MaxConcurrent > 0 {
+		return c.Ingress.MaxConcurrent
+	}
+	return DefaultIngressMaxConcurrent
 }

@@ -213,6 +213,11 @@ ingress:
   key-file: ""
   # Optional allow-list of auth IDs or file names eligible for ingress selection.
   pool: []
+  # Maximum raw or decoded request body size (default 67108864 = 64 MiB).
+  max-body-bytes: 67108864
+  # Maximum simultaneous native ingress requests (default 4). Excess requests
+  # receive HTTP 503 with Retry-After instead of multiplying body memory.
+  max-concurrent: 4
 
 # Routing strategy for selecting credentials when multiple match.
 routing:

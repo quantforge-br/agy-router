@@ -11,13 +11,16 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -26,10 +29,40 @@ import (
 )
 
 const (
-	nativeIngressMaxBodyBytes     = 64 << 20
 	nativeIngressMaxErrorBytes    = 8 << 20
 	nativeIngressDefaultGzipBytes = 4096
 )
+
+// nativeIngressConcurrencyGate bounds simultaneous native ingress requests so
+// raw, decoded and recompressed request bodies cannot exhaust the container.
+type nativeIngressConcurrencyGate struct {
+	mu     sync.Mutex
+	active int
+}
+
+func (g *nativeIngressConcurrencyGate) tryAcquire(limit int) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if limit > 0 && g.active >= limit {
+		return false
+	}
+	g.active++
+	return true
+}
+
+func (g *nativeIngressConcurrencyGate) release() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.active > 0 {
+		g.active--
+	}
+	g.mu.Unlock()
+}
 
 func isAntigravityNativeIngressPath(path string) bool {
 	return strings.HasPrefix(path, "/v1internal:") || strings.HasPrefix(path, "/v1alpha:")
@@ -83,9 +116,16 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		writeNativeError(c, http.StatusServiceUnavailable, "native ingress unavailable while Home mode is enabled")
 		return
 	}
+	if !s.nativeIngressGate.tryAcquire(cfg.EffectiveIngressMaxConcurrent()) {
+		c.Header("Retry-After", "1")
+		writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
+		return
+	}
+	defer s.nativeIngressGate.release()
 
 	start := time.Now()
-	body, errBody := readNativeIngressBody(c.Request)
+	path := c.Request.URL.Path
+	body, errBody := readNativeIngressBody(c.Request, cfg.EffectiveIngressMaxBodyBytes())
 	if errBody != nil {
 		status := http.StatusBadRequest
 		if errors.Is(errBody, errTooLarge) {
@@ -95,7 +135,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		return
 	}
 	model := extractNativeIngressModel(body)
-	path := c.Request.URL.Path
+	outboundBody, outboundContentEncoding := encodeNativeIngressBody(cfg, path, body)
 	pinAssertion := extractNativePinAssertion(c.Request.Header)
 	selectionHeaders := c.Request.Header.Clone()
 	if selectionHeaders == nil {
@@ -185,7 +225,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 
 		alreadyRefreshed := false
 		for {
-			attemptResp, retryAuth, errAttempt := s.executeNativeIngressAttempt(c, cfg, manager, executor, selected, model, opts, body, alreadyRefreshed)
+			attemptResp, retryAuth, errAttempt := s.executeNativeIngressAttempt(c, cfg, manager, executor, selected, model, opts, body, outboundBody, outboundContentEncoding, alreadyRefreshed)
 			if errAttempt != nil {
 				if c.Request.Context().Err() != nil {
 					writeNativeError(c, http.StatusGatewayTimeout, "client disconnected")
@@ -283,15 +323,22 @@ func authorizeNativeIngress(c *gin.Context, cfg *config.Config) (bool, error) {
 
 var errTooLarge = errors.New("request body exceeds native ingress limit")
 
-func readNativeIngressBody(req *http.Request) ([]byte, error) {
+func readNativeIngressBody(req *http.Request, maxBytes int64) ([]byte, error) {
 	if req == nil || req.Body == nil || req.Body == http.NoBody {
 		return nil, nil
 	}
-	raw, errRead := io.ReadAll(io.LimitReader(req.Body, nativeIngressMaxBodyBytes+1))
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultIngressMaxBodyBytes
+	}
+	raw, errRead := io.ReadAll(io.LimitReader(req.Body, maxBytes+1))
 	if errRead != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(errRead, &maxErr) || errors.Is(errRead, errTooLarge) {
+			return nil, errTooLarge
+		}
 		return nil, fmt.Errorf("read request body: %w", errRead)
 	}
-	if len(raw) > nativeIngressMaxBodyBytes {
+	if int64(len(raw)) > maxBytes {
 		return nil, errTooLarge
 	}
 	encoding := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
@@ -304,11 +351,11 @@ func readNativeIngressBody(req *http.Request) ([]byte, error) {
 			return nil, fmt.Errorf("decode gzip request: %w", errGzip)
 		}
 		defer func() { _ = reader.Close() }()
-		decoded, errDecode := io.ReadAll(io.LimitReader(reader, nativeIngressMaxBodyBytes+1))
+		decoded, errDecode := io.ReadAll(io.LimitReader(reader, maxBytes+1))
 		if errDecode != nil {
 			return nil, fmt.Errorf("decode gzip request: %w", errDecode)
 		}
-		if len(decoded) > nativeIngressMaxBodyBytes {
+		if int64(len(decoded)) > maxBytes {
 			return nil, errTooLarge
 		}
 		return decoded, nil
@@ -383,17 +430,21 @@ func (s *Server) selectNativeIngressAuth(ctx context.Context, manager *coreauth.
 		}
 	}
 	var lastErr error
-	firstSelection := true
+	fallbackMode := false
 	for {
-		selected, errSelect := manager.SelectAuthExcluding(ctx, "antigravity", model, opts, tried)
-		if errSelect != nil && model != "" && isNativeAuthNotFound(errSelect) && firstSelection {
+		selectionModel := model
+		if fallbackMode {
+			selectionModel = ""
+		}
+		selected, errSelect := manager.SelectAuthExcluding(ctx, "antigravity", selectionModel, opts, tried)
+		if errSelect != nil && model != "" && isNativeAuthNotFound(errSelect) && !fallbackMode {
 			// The native ingress must not depend on local model-catalog
 			// registration; when the requested model is not yet published for
 			// any account, fall back to ordinary credential selection once and
 			// let the upstream model check/failover decide.
-			selected, errSelect = manager.SelectAuthExcluding(ctx, "antigravity", "", opts, tried)
+			fallbackMode = true
+			continue
 		}
-		firstSelection = false
 		if errSelect != nil {
 			if lastErr != nil {
 				return nil, lastErr
@@ -416,8 +467,66 @@ func (s *Server) selectNativeIngressAuth(ctx context.Context, manager *coreauth.
 			lastErr = errEligible
 			continue
 		}
+		if fallbackMode && !nativeIngressAccountCatalogAllows(ctx, manager, selected, model) {
+			tried[selected.ID] = struct{}{}
+			lastErr = &coreauth.Error{
+				Code:       "model_not_available",
+				Message:    fmt.Sprintf("model %s is not available in antigravity account %s catalog", model, selected.ID),
+				HTTPStatus: http.StatusNotFound,
+			}
+			continue
+		}
 		return selected, nil
 	}
+}
+
+// nativeIngressAccountCatalogAllows enforces per-account catalog isolation when
+// selection falls back to model-less credential choice. Accounts with a
+// verified catalog snapshot must actually advertise the requested model; accounts
+// whose catalog has not been verified yet remain eligible so the upstream model
+// check can decide.
+func nativeIngressAccountCatalogAllows(ctx context.Context, manager *coreauth.Manager, selected *coreauth.Auth, model string) bool {
+	model = strings.TrimSpace(model)
+	if manager == nil || selected == nil || model == "" {
+		return true
+	}
+	if _, verified := manager.LookupAntigravityModelCapabilities(ctx, selected); !verified {
+		return true
+	}
+	target := nativeIngressCanonicalModelID(model)
+	if target == "" {
+		return true
+	}
+	published := registry.GetGlobalRegistry().GetModelsForClient(selected.ID)
+	if len(published) == 0 {
+		return false
+	}
+	for _, info := range published {
+		if info == nil {
+			continue
+		}
+		id := strings.TrimSpace(info.ID)
+		if selected.Prefix != "" {
+			if trimmed, ok := strings.CutPrefix(id, selected.Prefix+"/"); ok {
+				id = trimmed
+			}
+		}
+		if nativeIngressCanonicalModelID(id) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeIngressCanonicalModelID(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	if parsed := thinking.ParseSuffix(model); parsed.HasSuffix && strings.TrimSpace(parsed.ModelName) != "" {
+		model = parsed.ModelName
+	}
+	return strings.ToLower(strings.TrimSpace(model))
 }
 
 func nativeIngressEligibility(manager *coreauth.Manager, selected *coreauth.Auth, path string, assertion nativePinAssertion) error {
@@ -647,6 +756,8 @@ func (s *Server) executeNativeIngressAttempt(
 	model string,
 	opts cliproxyexecutor.Options,
 	decodedBody []byte,
+	outboundBody []byte,
+	outboundContentEncoding string,
 	alreadyRefreshed bool,
 ) (*nativeIngressAttempt, *coreauth.Auth, error) {
 	ctx := c.Request.Context()
@@ -663,7 +774,6 @@ func (s *Server) executeNativeIngressAttempt(
 	if rawQuery := c.Request.URL.RawQuery; rawQuery != "" {
 		upstreamURL += "?" + rawQuery
 	}
-	outboundBody, contentEncoding := encodeNativeIngressBody(cfg, path, decodedBody)
 	upstreamReq, errReq := http.NewRequestWithContext(ctx, c.Request.Method, upstreamURL, bytes.NewReader(outboundBody))
 	if errReq != nil {
 		return nil, nil, errReq
@@ -673,8 +783,13 @@ func (s *Server) executeNativeIngressAttempt(
 		contentType = "application/json"
 	}
 	upstreamReq.Header.Set("Content-Type", contentType)
-	if contentEncoding != "" {
-		upstreamReq.Header.Set("Content-Encoding", contentEncoding)
+	if outboundContentEncoding != "" {
+		upstreamReq.Header.Set("Content-Encoding", outboundContentEncoding)
+	}
+	// Carry the caller's response-encoding preference into HttpRequest so it
+	// can decompress upstream gzip whenever the caller did not accept it.
+	if acceptEncoding := strings.TrimSpace(c.GetHeader("Accept-Encoding")); acceptEncoding != "" {
+		upstreamReq.Header.Set("Accept-Encoding", acceptEncoding)
 	}
 	// Copy the allow-listed native headers that HttpRequest forwards.
 	for _, name := range []string{"X-Goog-Request-Reason", "X-Vertex-AI-LLM-Shared-Request-Type"} {
