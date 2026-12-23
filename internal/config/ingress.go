@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strings"
 )
@@ -47,29 +48,49 @@ func (c *Config) EffectiveIngressHeader() string {
 }
 
 // EffectiveIngressKey resolves the ingress secret from env, config, or key file.
-func (c *Config) EffectiveIngressKey() string {
+// An explicitly configured key file that cannot be read or is empty is an error
+// rather than silently falling back to an older secret.
+func (c *Config) EffectiveIngressKey() (string, error) {
 	if env := strings.TrimSpace(os.Getenv(IngressKeyEnv)); env != "" {
-		return env
+		return env, nil
 	}
-	if keyFile := strings.TrimSpace(os.Getenv(IngressKeyFileEnv)); keyFile != "" {
-		if raw, errRead := os.ReadFile(keyFile); errRead == nil {
-			if key := strings.TrimSpace(string(raw)); key != "" {
-				return key
-			}
+	if rawFile, ok := os.LookupEnv(IngressKeyFileEnv); ok {
+		keyFile := strings.TrimSpace(rawFile)
+		if keyFile == "" {
+			return "", fmt.Errorf("%s is set but empty", IngressKeyFileEnv)
 		}
+		key, err := readIngressKeyFile(keyFile)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", IngressKeyFileEnv, err)
+		}
+		return key, nil
 	}
 	if c == nil {
-		return ""
+		return "", nil
 	}
 	if key := strings.TrimSpace(c.Ingress.Key); key != "" {
-		return key
+		return key, nil
 	}
 	if keyFile := strings.TrimSpace(c.Ingress.KeyFile); keyFile != "" {
-		if raw, errRead := os.ReadFile(keyFile); errRead == nil {
-			return strings.TrimSpace(string(raw))
+		key, err := readIngressKeyFile(keyFile)
+		if err != nil {
+			return "", fmt.Errorf("ingress key-file: %w", err)
 		}
+		return key, nil
 	}
-	return ""
+	return "", nil
+}
+
+func readIngressKeyFile(path string) (string, error) {
+	raw, errRead := os.ReadFile(path)
+	if errRead != nil {
+		return "", fmt.Errorf("read %s: %w", path, errRead)
+	}
+	key := strings.TrimSpace(string(raw))
+	if key == "" {
+		return "", fmt.Errorf("key file %s is empty", path)
+	}
+	return key, nil
 }
 
 // IngressPool returns the trimmed configured pool entries.

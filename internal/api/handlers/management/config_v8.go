@@ -46,11 +46,16 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
 	if c.Request.Method == http.MethodGet && yamlRequest && configV8RawYAMLRequested(c) {
 		rawBytes := onDisk.Bytes()
+		displayBytes, errRedact := redactRawIngressKey(rawBytes)
+		if errRedact != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "redact_failed", "message": errRedact.Error()})
+			return
+		}
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("ETag", configV8ETag(diskHash))
 		useConfigServerID(c, rawConfigServerID(rawBytes, managementRequestIdentity(c).id))
-		c.Data(http.StatusOK, configYAMLContentType(rawBytes), rawBytes)
+		c.Data(http.StatusOK, configYAMLContentType(displayBytes), displayBytes)
 		return
 	}
 	data, commentedSections, err := config.ProjectV8ConfigLayout(onDisk.Bytes())
@@ -64,6 +69,9 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		return
 	}
 	root := doc.Content[0]
+	if c.Request.Method == http.MethodGet {
+		deleteConfigV8Path(root, []string{"ingress", "key"})
+	}
 	path := strings.Trim(c.Param("path"), "/")
 	parts := []string{}
 	if path != "" {
@@ -188,8 +196,11 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	if !yamlRequest && c.Request.Method != http.MethodDelete {
-		preserveV8TURNSecrets(root, before)
+	if c.Request.Method != http.MethodDelete {
+		preserveV8IngressKey(root, before)
+		if !yamlRequest {
+			preserveV8TURNSecrets(root, before)
+		}
 	}
 	// Revisions are owned by Home and must not become ordinary editable settings.
 	for _, field := range []string{"credentials/concurrency/lifecycle-config-revision", "credentials/concurrency/observation-barrier-revision", "plugins/auth-revision"} {
@@ -399,6 +410,75 @@ func preserveV8TURNSecrets(root, before *yaml.Node) {
 			break
 		}
 	}
+}
+
+// redactRawIngressKey removes an inline ingress.key from the raw YAML export
+// without disturbing files that do not contain one (those still return the
+// exact stored bytes). Invalid YAML is returned unchanged.
+func redactRawIngressKey(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return raw, nil
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	var docs []*yaml.Node
+	found := false
+	for {
+		var doc yaml.Node
+		errDecode := decoder.Decode(&doc)
+		if errors.Is(errDecode, io.EOF) {
+			break
+		}
+		if errDecode != nil {
+			return raw, nil
+		}
+		if len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+			if keyNode := configV8Node(doc.Content[0], []string{"ingress", "key"}); keyNode != nil && strings.TrimSpace(keyNode.Value) != "" {
+				deleteConfigV8Path(doc.Content[0], []string{"ingress", "key"})
+				found = true
+			}
+		}
+		docs = append(docs, &doc)
+	}
+	if !found {
+		return raw, nil
+	}
+	var buf bytes.Buffer
+	encoder := yaml.NewEncoder(&buf)
+	encoder.SetIndent(2)
+	for _, doc := range docs {
+		if errEncode := encoder.Encode(doc); errEncode != nil {
+			return nil, errEncode
+		}
+	}
+	if errClose := encoder.Close(); errClose != nil {
+		return nil, errClose
+	}
+	return buf.Bytes(), nil
+}
+
+// preserveV8IngressKey keeps an existing inline ingress key when a JSON or
+// YAML write omits the redacted field. Explicit empty/null values clear it and
+// DELETE removes it.
+func preserveV8IngressKey(root, before *yaml.Node) {
+	previous := configV8Node(before, []string{"ingress", "key"})
+	if previous == nil {
+		return
+	}
+	if configV8Node(root, []string{"ingress", "key"}) != nil {
+		return
+	}
+	ingress := configV8Node(root, []string{"ingress"})
+	if ingress == nil {
+		ingress = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "ingress"}, ingress)
+	}
+	if ingress.Kind != yaml.MappingNode {
+		return
+	}
+	ingress.Content = append(ingress.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "key"},
+		cloneConfigV8Node(previous))
 }
 
 func configV8Node(root *yaml.Node, parts []string) *yaml.Node {

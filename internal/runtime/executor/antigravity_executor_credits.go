@@ -1478,6 +1478,13 @@ func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 	return newAntigravityStatusErrWithHeaders(statusCode, nil, body)
 }
 
+// NewAntigravityStatusError builds the classified status error used by the
+// Antigravity executor for an upstream HTTP error response. It is exported for
+// callers that bypass Execute, such as the native CLI ingress.
+func NewAntigravityStatusError(statusCode int, headers http.Header, body []byte) error {
+	return newAntigravityStatusErrWithHeaders(statusCode, headers, body)
+}
+
 func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, body []byte) statusErr {
 	err := statusErr{code: statusCode, msg: logging.RedactCredentialSecrets(string(body))}
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {

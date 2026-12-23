@@ -196,6 +196,24 @@ access:
 #     max-string-bytes: 256
 #     staging-retention: 1m
 
+# Native Antigravity CLI ingress (/v1internal:* and /v1alpha:* pass-through).
+# Requests authenticate with the configured header (not a client API key) and
+# require a valid per-account client_profile; no request falls back to Hub
+# User-Agent defaults. Prefer AGY_INGRESS_KEY or AGY_INGRESS_KEY_FILE over an
+# inline key; management views redact the inline key.
+ingress:
+  # Default: true. Set false to return 404 for native ingress routes.
+  enabled: true
+  # Authentication header. Authorization: Bearer <key> is also accepted.
+  header: "X-Agy-Ingress-Key"
+  # Shared secret. Prefer AGY_INGRESS_KEY (environment).
+  key: ""
+  # Or read the secret from an owner-only file (prefer AGY_INGRESS_KEY_FILE).
+  # An explicitly configured key-file that is unreadable or empty fails startup.
+  key-file: ""
+  # Optional allow-list of auth IDs or file names eligible for ingress selection.
+  pool: []
+
 # Routing strategy for selecting credentials when multiple match.
 routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first

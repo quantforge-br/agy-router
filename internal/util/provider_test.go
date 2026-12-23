@@ -50,7 +50,12 @@ func TestMaskSensitiveHeaderValueMasksCookiesAndSecrets(t *testing.T) {
 		{key: "X-Api-Key", value: "sk-super-secret-api-key", wantLeak: "sk-super-secret-api-key"},
 		{key: "Cookie", value: "session=super-secret-cookie", wantLeak: "super-secret-cookie"},
 		{key: "Set-Cookie", value: "__cf_bm=super-secret-cf-cookie; Path=/; HttpOnly", wantLeak: "super-secret-cf-cookie"},
+		{key: "X-Agy-Ingress-Key", value: "ingress-secret-value", wantLeak: "ingress-secret-value"},
+		{key: "X-Custom-Secret-Header", value: "custom-secret-value", wantLeak: "custom-secret-value"},
 	} {
+		if tc.key == "X-Custom-Secret-Header" {
+			util.RegisterSensitiveHeaderName(tc.key)
+		}
 		masked := util.MaskSensitiveHeaderValue(tc.key, tc.value)
 		if strings.Contains(masked, tc.wantLeak) {
 			t.Fatalf("MaskSensitiveHeaderValue(%q) leaked %q in %q", tc.key, tc.wantLeak, masked)

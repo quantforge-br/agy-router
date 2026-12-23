@@ -85,8 +85,17 @@ func TestBackfillAntigravityProfilesCreatesUniqueStableProfiles(t *testing.T) {
 	if updated != 2 || len(ids) != 2 {
 		t.Fatalf("updated=%d ids=%v, want 2", updated, ids)
 	}
-	profileLegacy, okLegacy := antigravity.ProfileForMetadata(manager.List()[0].Metadata)
-	profileUnified, okUnified := antigravity.ProfileForMetadata(manager.List()[1].Metadata)
+	listAfterBackfill := manager.List()
+	profilesByID := make(map[string]antigravity.ClientProfile, len(listAfterBackfill))
+	for _, item := range listAfterBackfill {
+		profile, okProfile := antigravity.ProfileForMetadata(item.Metadata)
+		if !okProfile {
+			t.Fatalf("profile missing after backfill for %s", item.ID)
+		}
+		profilesByID[item.ID] = profile
+	}
+	profileLegacy, okLegacy := profilesByID["ag-legacy"]
+	profileUnified, okUnified := profilesByID["ag-unified"]
 	if !okLegacy || !okUnified {
 		t.Fatalf("profiles missing after backfill")
 	}
@@ -134,5 +143,122 @@ func TestAntigravityUserAgentOverrideUsesClientProfile(t *testing.T) {
 	auth.Attributes = map[string]string{"user_agent": "antigravity/custom/9.9 (aidev_client)"}
 	if got := AntigravityUserAgentOverride(auth, ""); got != "antigravity/custom/9.9 (aidev_client)" {
 		t.Fatalf("explicit user_agent override = %q", got)
+	}
+}
+
+func TestBackfillAntigravityProfilesReconcilesBothOAuthDirections(t *testing.T) {
+	store := &profileTestStore{}
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	now := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	profile, errProfile := antigravity.NewClientProfile("ag-both", "ag-both@example.com", false, time.Now())
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	profile.OAuthClient = antigravity.OAuthClientConsumer
+	metadata := map[string]any{
+		"type":           "antigravity",
+		"email":          "ag-both@example.com",
+		"access_token":   "token",
+		"refresh_token":  "refresh",
+		"expired":        now,
+		"oauth_client":   antigravity.OAuthClientUnified,
+		"client_profile": profile,
+	}
+	auth := &Auth{
+		ID:         "ag-both",
+		Provider:   "antigravity",
+		FileName:   "ag-both.json",
+		Status:     StatusActive,
+		Metadata:   metadata,
+		Attributes: map[string]string{AttributePath: "/tmp/ag-both.json"},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register: %v", errRegister)
+	}
+	updated, ids, errBackfill := manager.BackfillAntigravityProfiles(context.Background())
+	if errBackfill != nil || updated != 1 || len(ids) != 1 || ids[0] != "ag-both" {
+		t.Fatalf("consumer->unified backfill updated=%d ids=%v err=%v", updated, ids, errBackfill)
+	}
+	after, ok := antigravity.ProfileForMetadata(manager.List()[0].Metadata)
+	if !ok || after.OAuthClient != antigravity.OAuthClientUnified {
+		t.Fatalf("profile was not reconciled to unified: %+v", after)
+	}
+	if after.InstallationID != profile.InstallationID || after.InstallationUUID != profile.InstallationUUID || after.ProfileID != profile.ProfileID {
+		t.Fatalf("reconcile changed installation identity: %+v vs %+v", after, profile)
+	}
+
+	// Switching the credential back to legacy consumer must reconcile in the
+	// opposite direction while preserving installation identity.
+	modified, committed, errModify := manager.Modify(context.Background(), "ag-both", auth.RegistrationEpoch, func(current *Auth) error {
+		if current.Metadata == nil {
+			current.Metadata = map[string]any{}
+		}
+		current.Metadata["oauth_client"] = antigravity.OAuthClientConsumer
+		return nil
+	})
+	if errModify != nil || !committed || modified == nil {
+		t.Fatalf("modify to consumer err=%v committed=%v", errModify, committed)
+	}
+	updated, ids, errBackfill = manager.BackfillAntigravityProfiles(context.Background())
+	if errBackfill != nil || updated != 1 || len(ids) != 1 || ids[0] != "ag-both" {
+		t.Fatalf("unified->consumer backfill updated=%d ids=%v err=%v", updated, ids, errBackfill)
+	}
+	finalProfile, ok := antigravity.ProfileForMetadata(manager.List()[0].Metadata)
+	if !ok || finalProfile.OAuthClient != antigravity.OAuthClientConsumer {
+		t.Fatalf("profile was not reconciled to consumer: %+v", finalProfile)
+	}
+	if finalProfile.InstallationID != profile.InstallationID || finalProfile.ProfileID != profile.ProfileID {
+		t.Fatalf("reverse reconcile changed installation identity: %+v vs %+v", finalProfile, profile)
+	}
+}
+
+func TestBackfillAntigravityProfilesConcurrentDoesNotOverwrite(t *testing.T) {
+	store := &profileTestStore{}
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	now := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	auth := &Auth{
+		ID:       "ag-race",
+		Provider: "antigravity",
+		FileName: "ag-race.json",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"type":          "antigravity",
+			"email":         "ag-race@example.com",
+			"access_token":  "token",
+			"refresh_token": "refresh",
+			"expired":       now,
+		},
+		Attributes: map[string]string{AttributePath: "/tmp/ag-race.json"},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register: %v", errRegister)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, errBackfill := manager.BackfillAntigravityProfiles(context.Background()); errBackfill != nil {
+				errs <- errBackfill
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for errBackfill := range errs {
+		t.Fatalf("concurrent backfill: %v", errBackfill)
+	}
+	first, ok := antigravity.ProfileForMetadata(manager.List()[0].Metadata)
+	if !ok {
+		t.Fatal("profile missing after concurrent backfill")
+	}
+	updated, ids, errAgain := manager.BackfillAntigravityProfiles(context.Background())
+	if errAgain != nil || updated != 0 || len(ids) != 0 {
+		t.Fatalf("follow-up backfill updated=%d ids=%v err=%v", updated, ids, errAgain)
+	}
+	finalProfile, ok := antigravity.ProfileForMetadata(manager.List()[0].Metadata)
+	if !ok || finalProfile.InstallationID != first.InstallationID || finalProfile.ProfileID != first.ProfileID {
+		t.Fatalf("profile changed after concurrent backfill: %+v vs %+v", finalProfile, first)
 	}
 }

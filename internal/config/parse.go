@@ -119,6 +119,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return nil, errKVStore
 	}
+	if _, errIngressKey := cfg.EffectiveIngressKey(); errIngressKey != nil {
+		return nil, errIngressKey
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}

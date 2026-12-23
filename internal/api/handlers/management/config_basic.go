@@ -35,7 +35,11 @@ func (h *Handler) GetConfig(c *gin.Context) {
 		c.JSON(200, gin.H{})
 		return
 	}
-	c.JSON(200, new(*h.cfg))
+	redacted := h.cfg.CloneForRuntime()
+	if redacted != nil {
+		redacted.Ingress.Key = ""
+	}
+	c.JSON(200, redacted)
 }
 
 type releaseInfo struct {

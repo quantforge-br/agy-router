@@ -6,11 +6,33 @@ package util
 import (
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
 )
+
+var sensitiveHeaderNames sync.Map
+
+// RegisterSensitiveHeaderName marks a configured header as secret-bearing so
+// request and error logs always redact it. The configured ingress header can be
+// renamed by operators, so matching by keyword alone is not sufficient.
+func RegisterSensitiveHeaderName(name string) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return
+	}
+	sensitiveHeaderNames.Store(lower, struct{}{})
+}
+
+func isSensitiveHeaderName(lowerKey string) bool {
+	if lowerKey == "x-agy-ingress-key" || strings.Contains(lowerKey, "ingress") {
+		return true
+	}
+	_, ok := sensitiveHeaderNames.Load(lowerKey)
+	return ok
+}
 
 const openAICompatibleProviderPrefix = "openai-compatible-"
 
@@ -231,6 +253,9 @@ func MaskAuthorizationHeader(value string) string {
 //   - string: The masked value according to the header type; unchanged if not sensitive.
 func MaskSensitiveHeaderValue(key, value string) string {
 	lowerKey := strings.ToLower(strings.TrimSpace(key))
+	if isSensitiveHeaderName(lowerKey) {
+		return "[REDACTED]"
+	}
 	switch {
 	case lowerKey == "copilot-session-token":
 		return "[REDACTED]"

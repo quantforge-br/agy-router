@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -70,5 +71,44 @@ func TestParseClientProfileRejectsMalformedMetadata(t *testing.T) {
 	}
 	if _, ok := ParseClientProfile(map[string]any{}); ok {
 		t.Fatal("missing client_profile parsed unexpectedly")
+	}
+}
+
+func TestClientProfileValidateRejectsIncompleteOrUnapprovedIdentity(t *testing.T) {
+	valid, errProfile := NewClientProfile("auth-a", "a@example.com", false, time.Now())
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	cases := map[string]func(*ClientProfile){
+		"empty family":           func(p *ClientProfile) { p.Family = "" },
+		"wrong family":           func(p *ClientProfile) { p.Family = "other" },
+		"unapproved os":          func(p *ClientProfile) { p.OSType = "darwin" },
+		"unapproved arch":        func(p *ClientProfile) { p.Arch = "arm64" },
+		"wrong auth_method":      func(p *ClientProfile) { p.AuthMethod = "enterprise" },
+		"missing release sha":    func(p *ClientProfile) { p.PinnedReleaseSHA256 = "" },
+		"malformed release sha":  func(p *ClientProfile) { p.PinnedReleaseSHA256 = "not-a-sha" },
+		"unapproved release sha": func(p *ClientProfile) { p.PinnedReleaseSHA256 = strings.Repeat("0", 64) },
+		"missing installation":   func(p *ClientProfile) { p.InstallationID = "" },
+		"empty profile id":       func(p *ClientProfile) { p.ProfileID = "" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			profile := valid
+			mutate(&profile)
+			if err := profile.Validate(); err == nil {
+				t.Fatalf("Validate accepted invalid profile: %+v", profile)
+			}
+		})
+	}
+}
+
+func TestClientProfileUserAgentRequiresValidProfile(t *testing.T) {
+	profile, errProfile := NewClientProfile("auth-a", "a@example.com", false, time.Now())
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	profile.Family = ""
+	if ua, ok := ClientProfileUserAgent(map[string]any{"client_profile": profile}); ok || ua != "" {
+		t.Fatalf("ClientProfileUserAgent accepted invalid profile: %q", ua)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -66,7 +67,7 @@ func ingressProfileMap(t *testing.T, authID, oauthClient string) map[string]any 
 	return out
 }
 
-func ingressTestAuth(t *testing.T, id, token, upstreamURL, oauthClient string) *coreauth.Auth {
+func ingressTestAuth(t *testing.T, id, token, oauthClient string) *coreauth.Auth {
 	t.Helper()
 	metadata := map[string]any{
 		"type":           "antigravity",
@@ -75,7 +76,7 @@ func ingressTestAuth(t *testing.T, id, token, upstreamURL, oauthClient string) *
 		"refresh_token":  "refresh-" + id,
 		"expired":        time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 		"project_id":     "aicode-consumers",
-		"base_url":       upstreamURL,
+		"base_url":       antigravity.DailyAPIEndpoint,
 		"client_profile": ingressProfileMap(t, id, oauthClient),
 	}
 	if oauthClient == antigravity.OAuthClientUnified {
@@ -94,17 +95,34 @@ func ingressTestAuth(t *testing.T, id, token, upstreamURL, oauthClient string) *
 	}
 }
 
-func newIngressTestServer(t *testing.T, cfg *config.Config, manager *coreauth.Manager, decorator httptransport.Decorator) *httptest.Server {
+func newIngressTestServer(t *testing.T, cfg *config.Config, manager *coreauth.Manager, upstreamURL string, decorator httptransport.Decorator) *httptest.Server {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	if decorator != nil {
-		engine.Use(func(c *gin.Context) {
-			ctx := httptransport.WithDecorator(c.Request.Context(), decorator)
-			c.Request = c.Request.WithContext(ctx)
-			c.Next()
+	target, errParse := url.Parse(upstreamURL)
+	if errParse != nil {
+		t.Fatalf("parse upstream URL %q: %v", upstreamURL, errParse)
+	}
+	rewrite := func(next http.RoundTripper) http.RoundTripper {
+		return roundTripperFuncIngress(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			clone.URL.Scheme = target.Scheme
+			clone.URL.Host = target.Host
+			clone.Host = target.Host
+			return next.RoundTrip(clone)
 		})
 	}
+	combined := rewrite
+	if decorator != nil {
+		combined = func(next http.RoundTripper) http.RoundTripper {
+			return decorator(rewrite(next))
+		}
+	}
+	engine.Use(func(c *gin.Context) {
+		ctx := httptransport.WithDecorator(c.Request.Context(), combined)
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	})
 	server := &Server{
 		engine:   engine,
 		cfg:      cfg,
@@ -148,8 +166,8 @@ func TestNativeIngressRequiresIngressKeyAndSupportsOptions(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-a", "token-a", upstream.URL, antigravity.OAuthClientUnified))
-	router := newIngressTestServer(t, cfg, manager, nil)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-a", "token-a", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 
 	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`), map[string]string{"Content-Type": "application/json"})
@@ -201,8 +219,8 @@ func TestNativeIngressForwardsRawRequestWithProfileHeaders(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-unified", "token-unified", upstream.URL, antigravity.OAuthClientUnified))
-	router := newIngressTestServer(t, cfg, manager, nil)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-unified", "token-unified", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 
 	payload := []byte(`{"project":"aicode-consumers","requestId":"agent/cascade-1/123/traj-1/1","request":{"contents":[],"labels":{"cascade_id":"cascade-1","root_cascade_id":"root-1","trajectory_id":"traj-1","request_id":"req-1"},"sessionId":"sess-1"}}`)
@@ -265,8 +283,8 @@ func TestNativeIngressLegacyAccountOmitsAccountTrackAndGzipsLargeStream(t *testi
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-legacy", "token-legacy", upstream.URL, antigravity.OAuthClientConsumer))
-	router := newIngressTestServer(t, cfg, manager, nil)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-legacy", "token-legacy", antigravity.OAuthClientConsumer))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 
 	large := bytes.Repeat([]byte("a"), 8192)
@@ -321,8 +339,8 @@ func TestNativeIngressDecodesGzipRequestAndPassesSSE(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-sse", "token-sse", upstream.URL, antigravity.OAuthClientUnified))
-	router := newIngressTestServer(t, cfg, manager, nil)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-sse", "token-sse", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 
 	payload := []byte(`{"request":{"labels":{"cascade_id":"c-1"},"sessionId":"s-1"}}`)
@@ -361,8 +379,8 @@ func TestNativeIngressStreamsFirstSSEChunkBeforeCompletion(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-stream", "token-stream", upstream.URL, antigravity.OAuthClientUnified))
-	router := newIngressTestServer(t, cfg, manager, nil)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-stream", "token-stream", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 
 	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:streamGenerateContent?alt=sse", []byte(`{"request":{"labels":{"cascade_id":"stream-c"},"sessionId":"stream-s"}}`), map[string]string{
@@ -404,10 +422,10 @@ func TestNativeIngressSessionAffinityAndQuotaFailover(t *testing.T) {
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
 	manager := newIngressTestManager(t, cfg,
-		ingressTestAuth(t, "auth-a", "token-a", upstream.URL, antigravity.OAuthClientUnified),
-		ingressTestAuth(t, "auth-b", "token-b", upstream.URL, antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "auth-a", "token-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "auth-b", "token-b", antigravity.OAuthClientUnified),
 	)
-	router := newIngressTestServer(t, cfg, manager, nil)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 
 	headers := map[string]string{"X-Agy-Ingress-Key": "ingress-secret", "Content-Type": "application/json"}
@@ -456,7 +474,7 @@ func TestNativeIngress401RefreshesOnceWithUnifiedClientAndRetries(t *testing.T) 
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	auth := ingressTestAuth(t, "auth-refresh", "token-old", upstream.URL, antigravity.OAuthClientUnified)
+	auth := ingressTestAuth(t, "auth-refresh", "token-old", antigravity.OAuthClientUnified)
 	manager := newIngressTestManager(t, cfg, auth)
 	decorator := func(next http.RoundTripper) http.RoundTripper {
 		return roundTripperFuncIngress(func(req *http.Request) (*http.Response, error) {
@@ -476,7 +494,7 @@ func TestNativeIngress401RefreshesOnceWithUnifiedClientAndRetries(t *testing.T) 
 			return next.RoundTrip(req)
 		})
 	}
-	router := newIngressTestServer(t, cfg, manager, decorator)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, decorator)
 	defer router.Close()
 
 	payload := []byte(`{"request":{"labels":{"cascade_id":"refresh-c"},"sessionId":"sess-r"}}`)
@@ -521,10 +539,10 @@ func TestNativeIngressGenericPathAndControlSessionStickiness(t *testing.T) {
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
 	manager := newIngressTestManager(t, cfg,
-		ingressTestAuth(t, "auth-a", "token-a", upstream.URL, antigravity.OAuthClientUnified),
-		ingressTestAuth(t, "auth-b", "token-b", upstream.URL, antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "auth-a", "token-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "auth-b", "token-b", antigravity.OAuthClientUnified),
 	)
-	router := newIngressTestServer(t, cfg, manager, nil)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
 	headers := map[string]string{
 		"X-Agy-Ingress-Key": "ingress-secret",
@@ -553,3 +571,384 @@ func TestNativeIngressGenericPathAndControlSessionStickiness(t *testing.T) {
 type roundTripperFuncIngress func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFuncIngress) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestNativeBaseURLForAuthRejectsUntrustedDestinations(t *testing.T) {
+	for _, raw := range []string{
+		"http://daily-cloudcode-pa.googleapis.com",
+		"https://evil.example",
+		"https://daily-cloudcode-pa.googleapis.com/path",
+		"https://daily-cloudcode-pa.googleapis.com?x=1",
+		"https://daily-cloudcode-pa.googleapis.com#frag",
+		"https://user:pass@daily-cloudcode-pa.googleapis.com",
+		"https://127.0.0.1",
+		"https://localhost:8443",
+		"https://daily-cloudcode-pa.googleapis.com:8443",
+	} {
+		auth := &coreauth.Auth{ID: "auth-bad", Metadata: map[string]any{"base_url": raw}}
+		if got, errBase := nativeBaseURLForAuth(auth, "/v1internal:loadCodeAssist"); errBase == nil {
+			t.Fatalf("nativeBaseURLForAuth(%q) accepted as %q", raw, got)
+		}
+	}
+	auth := &coreauth.Auth{ID: "auth-good", Metadata: map[string]any{"base_url": "https://daily-cloudcode-pa.googleapis.com/"}}
+	if got, errBase := nativeBaseURLForAuth(auth, "/v1internal:loadCodeAssist"); errBase != nil || got != antigravity.DailyAPIEndpoint {
+		t.Fatalf("trusted base_url = %q, %v", got, errBase)
+	}
+	if got, errBase := nativeBaseURLForAuth(&coreauth.Auth{}, "/v1alpha:fetchConfig"); errBase != nil || got != antigravity.AICodeAPIEndpoint {
+		t.Fatalf("v1alpha default = %q, %v", got, errBase)
+	}
+}
+
+func TestNativeIngressRejectsUntrustedBaseURLAndMissingProfile(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	t.Run("untrusted base_url", func(t *testing.T) {
+		cfg := ingressConfig(upstream.URL)
+		auth := ingressTestAuth(t, "auth-bad-url", "token-bad", antigravity.OAuthClientUnified)
+		auth.Metadata["base_url"] = "http://127.0.0.1:9999"
+		manager := newIngressTestManager(t, cfg, auth)
+		router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+		defer router.Close()
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{"X-Agy-Ingress-Key": "ingress-secret"})
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "invalid_base_url") {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("missing client profile", func(t *testing.T) {
+		cfg := ingressConfig(upstream.URL)
+		auth := ingressTestAuth(t, "auth-no-profile", "token-no-profile", antigravity.OAuthClientUnified)
+		delete(auth.Metadata, "client_profile")
+		manager := newIngressTestManager(t, cfg, auth)
+		router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+		defer router.Close()
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"X-Agy-CLI-Version": antigravity.ApprovedCLIVersion,
+			"X-Agy-CLI-Cl":      antigravity.ApprovedCLIChangelist,
+			"X-Agy-Pin-SHA256":  antigravity.ApprovedReleaseSHA256,
+		})
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "client_profile") {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+	})
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream called %d times for ineligible accounts", upstreamHits.Load())
+	}
+}
+
+func TestNativeIngressPinValidationMismatchSkipsToMatchingAccount(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+
+	t.Run("hash mismatch rejected", func(t *testing.T) {
+		manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-pin", "token-pin", antigravity.OAuthClientUnified))
+		router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+		defer router.Close()
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"X-Agy-CLI-Version": antigravity.ApprovedCLIVersion,
+			"X-Agy-CLI-Cl":      antigravity.ApprovedCLIChangelist,
+			"X-Agy-Pin-SHA256":  strings.Repeat("0", 64),
+		})
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "pin mismatch") {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+	})
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream called %d times on pin mismatch", upstreamHits.Load())
+	}
+
+	t.Run("mismatched account filtered from mixed pool", func(t *testing.T) {
+		mismatch := ingressTestAuth(t, "auth-legacy-profile", "token-legacy-profile", antigravity.OAuthClientUnified)
+		legacyProfile, errProfile := antigravity.NewClientProfile("auth-legacy-profile", "legacy@example.com", true, time.Now())
+		if errProfile != nil {
+			t.Fatal(errProfile)
+		}
+		legacyProfile.CLIVersion = antigravity.LegacyApprovedCLIVersion
+		legacyProfile.CL = antigravity.LegacyApprovedCLIChangelist
+		legacyProfile.PinnedReleaseSHA256 = antigravity.ApprovedReleaseSHA256
+		if errValidate := legacyProfile.Validate(); errValidate != nil {
+			t.Fatalf("legacy test profile invalid: %v", errValidate)
+		}
+		encoded, errMarshal := json.Marshal(legacyProfile)
+		if errMarshal != nil {
+			t.Fatal(errMarshal)
+		}
+		var profileMap map[string]any
+		if errUnmarshal := json.Unmarshal(encoded, &profileMap); errUnmarshal != nil {
+			t.Fatal(errUnmarshal)
+		}
+		mismatch.Metadata["client_profile"] = profileMap
+		match := ingressTestAuth(t, "auth-current-profile", "token-current-profile", antigravity.OAuthClientUnified)
+		manager := newIngressTestManager(t, cfg, mismatch, match)
+		router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+		defer router.Close()
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"X-Agy-CLI-Version": antigravity.ApprovedCLIVersion,
+			"X-Agy-CLI-Cl":      antigravity.ApprovedCLIChangelist,
+			"X-Agy-Pin-SHA256":  antigravity.ApprovedReleaseSHA256,
+		})
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		if resp.Header.Get("X-Agy-Account-Id") != "auth-current-profile" {
+			t.Fatalf("account=%q", resp.Header.Get("X-Agy-Account-Id"))
+		}
+	})
+}
+
+func TestNativeIngressTransportErrorReturns502AndDoesNotCoolAccount(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-transport", "token-transport", antigravity.OAuthClientUnified))
+	transportFailure := func(http.RoundTripper) http.RoundTripper {
+		return roundTripperFuncIngress(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("dial failed")
+		})
+	}
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, transportFailure)
+	defer router.Close()
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{"X-Agy-Ingress-Key": "ingress-secret"})
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), `"error"`) {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	auth, ok := manager.GetByID("auth-transport")
+	if !ok || auth == nil {
+		t.Fatal("auth missing")
+	}
+	if auth.Unavailable || !auth.NextRetryAfter.IsZero() {
+		t.Fatalf("transport error cooled account: unavailable=%v next=%v last=%+v", auth.Unavailable, auth.NextRetryAfter, auth.LastError)
+	}
+}
+
+func TestNativeIngressClientCancelDoesNotCoolAccount(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-cancel", "token-cancel", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, router.URL+"/v1internal:streamGenerateContent?alt=sse", strings.NewReader(`{}`))
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	req.Header.Set("X-Agy-Ingress-Key", "ingress-secret")
+	done := make(chan struct{})
+	go func() {
+		resp, errDo := http.DefaultClient.Do(req)
+		if errDo == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream request did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client request did not return after cancel")
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		auth, ok := manager.GetByID("auth-cancel")
+		if ok && auth != nil && auth.LastError == nil && !auth.Unavailable {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancel cooled or failed account: %+v", auth)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestNativeIngressTerminalPolicyDenialStopsFailover(t *testing.T) {
+	var hits atomic.Int32
+	const tosBody = `{"error":{"code":403,"message":"disabled for violation of Terms of Service","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{}}]}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, tosBody)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg,
+		ingressTestAuth(t, "auth-tos-a", "token-tos-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "auth-tos-b", "token-tos-b", antigravity.OAuthClientUnified),
+	)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:streamGenerateContent?alt=sse", []byte(`{}`), map[string]string{"X-Agy-Ingress-Key": "ingress-secret"})
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "TOS_VIOLATION") {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("terminal policy denial retried across accounts: hits=%d", hits.Load())
+	}
+}
+
+func TestNativeIngressClientErrorIsNeutral(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-400", "token-400", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{"X-Agy-Ingress-Key": "ingress-secret"})
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "bad request") {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	auth, ok := manager.GetByID("auth-400")
+	if !ok || auth == nil {
+		t.Fatal("auth missing")
+	}
+	if auth.LastError != nil || auth.Unavailable {
+		t.Fatalf("400 client error recorded as account failure: %+v", auth.LastError)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("400 retried: hits=%d", hits.Load())
+	}
+}
+
+func TestNativeIngressTruncatedStreamAbortsConnection(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("upstream response writer does not support hijacking")
+			return
+		}
+		conn, buf, errHijack := hijacker.Hijack()
+		if errHijack != nil {
+			t.Error(errHijack)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = buf.WriteString("c\r\ndata: first\n\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-trunc", "token-trunc", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+	req, errReq := http.NewRequest(http.MethodPost, router.URL+"/v1internal:streamGenerateContent?alt=sse", strings.NewReader(`{}`))
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	req.Header.Set("X-Agy-Ingress-Key", "ingress-secret")
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatalf("Do: %v", errDo)
+	}
+	body, errRead := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if errRead == nil {
+		t.Fatalf("truncated upstream stream ended cleanly with %q", body)
+	}
+	if !strings.Contains(string(body), "data: first") {
+		t.Fatalf("first chunk missing before abort: %q", body)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		auth, ok := manager.GetByID("auth-trunc")
+		if ok && auth != nil && auth.Failed > 0 && !auth.Unavailable && auth.NextRetryAfter.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stream truncation not recorded without cooldown: %+v", auth)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestNativeIngressOptionsRequiresKeyThroughCORS(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("OPTIONS reached upstream")
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-options", "token-options", antigravity.OAuthClientUnified))
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(corsMiddleware())
+	server := &Server{
+		engine:   engine,
+		cfg:      cfg,
+		handlers: handlers.NewBaseAPIHandlers(effectiveSDKConfig(cfg), manager),
+	}
+	engine.NoRoute(server.pluginManagementNoRoute)
+	router := httptest.NewServer(engine)
+	defer router.Close()
+	req, _ := http.NewRequest(http.MethodOptions, router.URL+"/v1internal:loadCodeAssist", nil)
+	req.Header.Set("X-Agy-Ingress-Key", "wrong")
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatal(errDo)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("OPTIONS with wrong key status=%d, want 401", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodOptions, router.URL+"/v1internal:loadCodeAssist", nil)
+	req.Header.Set("X-Agy-Ingress-Key", "ingress-secret")
+	resp, errDo = http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatal(errDo)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("OPTIONS with valid key status=%d, want 204", resp.StatusCode)
+	}
+}

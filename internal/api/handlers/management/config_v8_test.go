@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
@@ -1590,4 +1591,117 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 			t.Fatalf("empty raw GET ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(nil)))
 		}
 	})
+}
+
+func TestConfigV8IngressKeyRedactionAndPreservation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "super-secret-ingress-key"
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Agy-Ingress-Key\n  key: " + secret + "\n  pool: [auth-a]\n")
+	if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	cfg, errLoad := config.LoadConfig(path)
+	if errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	h := &Handler{cfg: cfg, configFilePath: path}
+	router := gin.New()
+	router.GET("/v8/management/config", h.ConfigV8)
+	router.PUT("/v8/management/config", h.ConfigV8)
+	router.GET("/v8/management/config.yaml", h.ConfigV8)
+	router.GET("/v8/management/config/*path", h.ConfigV8)
+	router.PUT("/v8/management/config/*path", h.ConfigV8)
+	router.DELETE("/v8/management/config/*path", h.ConfigV8)
+
+	jsonGet := httptest.NewRecorder()
+	router.ServeHTTP(jsonGet, httptest.NewRequest(http.MethodGet, "/v8/management/config", nil))
+	if jsonGet.Code != http.StatusOK {
+		t.Fatalf("GET JSON status=%d body=%s", jsonGet.Code, jsonGet.Body.String())
+	}
+	if strings.Contains(jsonGet.Body.String(), secret) {
+		t.Fatalf("JSON config view leaked ingress key: %s", jsonGet.Body.String())
+	}
+	var parsed map[string]any
+	if errUnmarshal := json.Unmarshal(jsonGet.Body.Bytes(), &parsed); errUnmarshal != nil {
+		t.Fatal(errUnmarshal)
+	}
+	ingress, _ := parsed["ingress"].(map[string]any)
+	if ingress == nil || ingress["enabled"] != true {
+		t.Fatalf("JSON config view lost ingress section: %s", jsonGet.Body.String())
+	}
+	if _, exists := ingress["key"]; exists {
+		t.Fatalf("JSON config view kept ingress.key: %s", jsonGet.Body.String())
+	}
+
+	for _, url := range []string{"/v8/management/config/ingress", "/v8/management/config/ingress/key", "/v8/management/config.yaml"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if rec.Code != http.StatusOK && rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status=%d body=%s", url, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Fatalf("GET %s leaked ingress key: %s", url, rec.Body.String())
+		}
+	}
+
+	rawRec := httptest.NewRecorder()
+	router.ServeHTTP(rawRec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml?raw=true", nil))
+	if rawRec.Code != http.StatusOK || strings.Contains(rawRec.Body.String(), secret) {
+		t.Fatalf("raw GET leaked ingress key or failed: status=%d body=%s", rawRec.Code, rawRec.Body.String())
+	}
+	diskBytes, errReadDisk := os.ReadFile(path)
+	if errReadDisk != nil {
+		t.Fatal(errReadDisk)
+	}
+	if got := rawRec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(diskBytes)) {
+		t.Fatalf("raw GET ETag=%q want disk hash", got)
+	}
+
+	// Re-writing the redacted JSON view keeps the existing ingress key.
+	put := httptest.NewRequest(http.MethodPut, "/v8/management/config", bytes.NewReader(jsonGet.Body.Bytes()))
+	putRec := httptest.NewRecorder()
+	router.ServeHTTP(putRec, put)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT redacted JSON status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	reloaded, errReload := config.LoadConfig(path)
+	if errReload != nil {
+		t.Fatal(errReload)
+	}
+	if reloaded.Ingress.Key != secret {
+		t.Fatalf("PUT redacted JSON lost ingress key: %q", reloaded.Ingress.Key)
+	}
+
+	// Explicit empty value clears the key.
+	clearReq := httptest.NewRequest(http.MethodPut, "/v8/management/config/ingress/key", strings.NewReader(`""`))
+	clearRec := httptest.NewRecorder()
+	router.ServeHTTP(clearRec, clearReq)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("PUT empty ingress key status=%d body=%s", clearRec.Code, clearRec.Body.String())
+	}
+	reloaded, errReload = config.LoadConfig(path)
+	if errReload != nil {
+		t.Fatal(errReload)
+	}
+	if reloaded.Ingress.Key != "" {
+		t.Fatalf("explicit empty ingress key did not clear secret: %q", reloaded.Ingress.Key)
+	}
+}
+
+func TestGetConfigRedactsIngressKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{}
+	cfg.Ingress.Key = "legacy-secret-ingress-key"
+	h := &Handler{cfg: cfg}
+	router := gin.New()
+	router.GET("/config", h.GetConfig)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/config", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /config status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "legacy-secret-ingress-key") {
+		t.Fatalf("GetConfig leaked ingress key: %s", rec.Body.String())
+	}
 }

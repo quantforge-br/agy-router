@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -30,6 +31,19 @@ const (
 	LegacyApprovedCLIVersion    = "1.5.28"
 	LegacyApprovedCLIChangelist = "1040625269"
 )
+
+type approvedCLIProfile struct {
+	version    string
+	cl         string
+	osType     string
+	arch       string
+	authMethod string
+}
+
+var approvedCLIProfiles = []approvedCLIProfile{
+	{version: ApprovedCLIVersion, cl: ApprovedCLIChangelist, osType: ApprovedCLIOS, arch: ApprovedCLIArch, authMethod: ApprovedCLIAuthMethod},
+	{version: LegacyApprovedCLIVersion, cl: LegacyApprovedCLIChangelist, osType: ApprovedCLIOS, arch: ApprovedCLIArch, authMethod: ApprovedCLIAuthMethod},
+}
 
 // ClientProfile is the persisted, non-secret client identity of one account.
 type ClientProfile struct {
@@ -80,20 +94,18 @@ func (p ClientProfile) Validate() error {
 	if p.SchemaVersion != ClientProfileSchemaVersion {
 		return fmt.Errorf("schema_version must be %d", ClientProfileSchemaVersion)
 	}
-	if p.Family != "" && p.Family != ClientProfileFamily {
+	if p.Family != ClientProfileFamily {
 		return fmt.Errorf("family must be %q", ClientProfileFamily)
 	}
-	if !isApprovedCLITuple(p.CLIVersion, p.CL) {
-		return fmt.Errorf("unapproved cli_version/cl tuple %q/%q", p.CLIVersion, p.CL)
+	if !isApprovedCLIProfile(p.CLIVersion, p.CL, p.OSType, p.Arch, p.AuthMethod) {
+		return fmt.Errorf("unapproved CLI profile tuple %q/%q/%q/%q/%q", p.CLIVersion, p.CL, p.OSType, p.Arch, p.AuthMethod)
 	}
-	if strings.TrimSpace(p.OSType) != "linux" && strings.TrimSpace(p.OSType) != "darwin" && strings.TrimSpace(p.OSType) != "windows" {
-		return fmt.Errorf("unsupported os_type %q", p.OSType)
+	releaseSHA := strings.ToLower(strings.TrimSpace(p.PinnedReleaseSHA256))
+	if !pinSHA256Pattern.MatchString(releaseSHA) {
+		return fmt.Errorf("pinned_release_sha256 must be 64 lowercase hex characters")
 	}
-	if strings.TrimSpace(p.Arch) != "amd64" && strings.TrimSpace(p.Arch) != "arm64" {
-		return fmt.Errorf("unsupported arch %q", p.Arch)
-	}
-	if strings.TrimSpace(p.AuthMethod) == "" {
-		return fmt.Errorf("auth_method is required")
+	if strings.TrimSpace(p.CLIVersion) == ApprovedCLIVersion && releaseSHA != ApprovedReleaseSHA256 {
+		return fmt.Errorf("pinned_release_sha256 %q does not match approved release", p.PinnedReleaseSHA256)
 	}
 	switch strings.ToLower(strings.TrimSpace(p.OAuthClient)) {
 	case OAuthClientUnified, OAuthClientConsumer, "legacy":
@@ -112,14 +124,21 @@ func (p ClientProfile) Validate() error {
 	return nil
 }
 
-func isApprovedCLITuple(version, cl string) bool {
+func isApprovedCLIProfile(version, cl, osType, arch, authMethod string) bool {
 	version = strings.TrimSpace(version)
 	cl = strings.TrimSpace(cl)
-	if version == ApprovedCLIVersion && cl == ApprovedCLIChangelist {
-		return true
+	osType = strings.TrimSpace(osType)
+	arch = strings.TrimSpace(arch)
+	authMethod = strings.TrimSpace(authMethod)
+	for _, profile := range approvedCLIProfiles {
+		if version == profile.version && cl == profile.cl && osType == profile.osType && arch == profile.arch && authMethod == profile.authMethod {
+			return true
+		}
 	}
-	return version == LegacyApprovedCLIVersion && cl == LegacyApprovedCLIChangelist
+	return false
 }
+
+var pinSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func isUUIDv4(raw string) bool {
 	raw = strings.TrimSpace(raw)
@@ -200,7 +219,7 @@ func ParseClientProfile(metadata map[string]any) (ClientProfile, bool) {
 // ClientProfileUserAgent returns the profile User-Agent when a valid profile is
 // present on metadata.
 func ClientProfileUserAgent(metadata map[string]any) (string, bool) {
-	profile, ok := ParseClientProfile(metadata)
+	profile, ok := ProfileForMetadata(metadata)
 	if !ok {
 		return "", false
 	}

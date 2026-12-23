@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
+
+var errAntigravityProfileUnchanged = errors.New("antigravity profile unchanged")
 
 // BackfillAntigravityProfiles assigns a stable unique client_profile to every
 // file-backed Antigravity account that lacks a valid profile. Existing profiles
@@ -28,7 +31,7 @@ func (m *Manager) BackfillAntigravityProfiles(ctx context.Context) (int, []strin
 	updatedIDs := make([]string, 0)
 	var firstErr error
 	for _, candidate := range auths {
-		if candidate == nil || candidate.Disabled || candidate.Status == StatusDisabled {
+		if candidate == nil {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
@@ -41,41 +44,36 @@ func (m *Manager) BackfillAntigravityProfiles(ctx context.Context) (int, []strin
 		if candidate.FileName == "" && path == "" {
 			continue
 		}
-		unified := antigravity.IsUnifiedOAuthMetadata(candidate.Metadata)
-		if profile, ok := antigravity.ParseClientProfile(candidate.Metadata); ok && profile.Validate() == nil {
-			if !unified || profile.OAuthClient == antigravity.OAuthClientUnified {
-				continue
-			}
-			profile.OAuthClient = antigravity.OAuthClientUnified
-			profile.UpdatedAt = now.Format(time.RFC3339)
-			updated, committed, errModify := m.Modify(ctx, candidate.ID, candidate.RegistrationEpoch, func(current *Auth) error {
-				return setClientProfileMetadata(current, profile)
-			})
-			if errModify != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("update antigravity profile %s: %w", candidate.ID, errModify)
-				}
-				continue
-			}
-			if committed && updated != nil {
-				updatedIDs = append(updatedIDs, candidate.ID)
-			}
-			continue
-		}
-		email, _ := candidate.Metadata["email"].(string)
-		profile, errProfile := antigravity.NewClientProfile(candidate.ID, email, unified, now)
-		if errProfile != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("generate antigravity profile %s: %w", candidate.ID, errProfile)
-			}
-			continue
-		}
 		updated, committed, errModify := m.Modify(ctx, candidate.ID, candidate.RegistrationEpoch, func(current *Auth) error {
+			if current == nil {
+				return errAntigravityProfileUnchanged
+			}
+			unified := antigravity.IsUnifiedOAuthMetadata(current.Metadata)
+			if profile, ok := antigravity.ParseClientProfile(current.Metadata); ok && profile.Validate() == nil {
+				if profileOAuthClientMatches(profile, unified) {
+					return errAntigravityProfileUnchanged
+				}
+				if unified {
+					profile.OAuthClient = antigravity.OAuthClientUnified
+				} else {
+					profile.OAuthClient = antigravity.OAuthClientConsumer
+				}
+				profile.UpdatedAt = now.Format(time.RFC3339)
+				return setClientProfileMetadata(current, profile)
+			}
+			email, _ := current.Metadata["email"].(string)
+			profile, errProfile := antigravity.NewClientProfile(current.ID, email, unified, now)
+			if errProfile != nil {
+				return errProfile
+			}
 			return setClientProfileMetadata(current, profile)
 		})
+		if errors.Is(errModify, errAntigravityProfileUnchanged) {
+			continue
+		}
 		if errModify != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("backfill antigravity profile %s: %w", candidate.ID, errModify)
+				firstErr = fmt.Errorf("reconcile antigravity profile %s: %w", candidate.ID, errModify)
 			}
 			continue
 		}
@@ -84,6 +82,13 @@ func (m *Manager) BackfillAntigravityProfiles(ctx context.Context) (int, []strin
 		}
 	}
 	return len(updatedIDs), updatedIDs, firstErr
+}
+
+func profileOAuthClientMatches(profile antigravity.ClientProfile, unified bool) bool {
+	if unified {
+		return profile.OAuthClient == antigravity.OAuthClientUnified
+	}
+	return profile.OAuthClient == antigravity.OAuthClientConsumer || profile.OAuthClient == "legacy"
 }
 
 func setClientProfileMetadata(auth *Auth, profile antigravity.ClientProfile) error {

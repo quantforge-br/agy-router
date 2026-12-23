@@ -439,7 +439,7 @@ func corsMiddleware() gin.HandlerFunc {
 		c.Header("Access-Control-Allow-Headers", corsAllowHeadersValue(c.Request))
 		c.Header("Access-Control-Expose-Headers", corsExposedResponseHeadersJoined)
 
-		if c.Request.Method == "OPTIONS" {
+		if c.Request.Method == "OPTIONS" && (c.Request == nil || c.Request.URL == nil || !isAntigravityNativeIngressPath(c.Request.URL.Path)) {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusNoContent)
 			return
