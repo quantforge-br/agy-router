@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -16,6 +17,9 @@ const (
 	// request can transiently hold raw, decoded and recompressed bodies, so the
 	// cap keeps the worst-case memory footprint bounded (4 * ~192 MiB).
 	DefaultIngressMaxConcurrent = 4
+	// DefaultIngressQueueWaitSeconds bounds how long a request waits for a free
+	// slot before it is rejected. Queued requests have not read their body yet.
+	DefaultIngressQueueWaitSeconds = 30
 	// IngressKeyEnv and IngressKeyFileEnv override the configured ingress key.
 	IngressKeyEnv     = "AGY_INGRESS_KEY"
 	IngressKeyFileEnv = "AGY_INGRESS_KEY_FILE"
@@ -38,6 +42,9 @@ type IngressConfig struct {
 	MaxBodyBytes int64 `yaml:"max-body-bytes,omitempty" json:"max-body-bytes,omitempty"`
 	// MaxConcurrent caps simultaneous native ingress requests (default 4).
 	MaxConcurrent int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
+	// QueueWaitSeconds bounds the wait for a free slot (default 30). Negative
+	// values reject excess requests immediately.
+	QueueWaitSeconds int `yaml:"queue-wait-seconds,omitempty" json:"queue-wait-seconds,omitempty"`
 }
 
 // IsEnabled reports whether the native ingress is enabled (default true).
@@ -167,4 +174,13 @@ func (c *Config) EffectiveIngressMaxConcurrent() int {
 		return c.Ingress.MaxConcurrent
 	}
 	return DefaultIngressMaxConcurrent
+}
+
+// EffectiveIngressQueueWait returns how long a request may wait for a free slot.
+// Zero means excess requests are rejected immediately.
+func (c *Config) EffectiveIngressQueueWait() time.Duration {
+	if c == nil || c.Ingress.QueueWaitSeconds == 0 {
+		return DefaultIngressQueueWaitSeconds * time.Second
+	}
+	return time.Duration(max(c.Ingress.QueueWaitSeconds, 0)) * time.Second
 }

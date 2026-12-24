@@ -85,7 +85,7 @@ func TestIngressSectionSurvivesV8MigrationAndValidation(t *testing.T) {
 	if errWrite := os.WriteFile(keyFile, []byte("file-key\n"), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
-	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Custom-Ingress\n  key-file: " + keyFile + "\n  pool: [auth-a]\n  max-body-bytes: 1048576\n  max-concurrent: 2\n")
+	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Custom-Ingress\n  key-file: " + keyFile + "\n  pool: [auth-a]\n  max-body-bytes: 1048576\n  max-concurrent: 2\n  queue-wait-seconds: 7\n")
 	if errValidate := ValidateV8Config(raw); errValidate != nil {
 		t.Fatalf("ValidateV8Config: %v", errValidate)
 	}
@@ -103,7 +103,7 @@ func TestIngressSectionSurvivesV8MigrationAndValidation(t *testing.T) {
 	if !cfg.Ingress.IsEnabled() || cfg.Ingress.Header != "X-Custom-Ingress" || cfg.Ingress.KeyFile != keyFile {
 		t.Fatalf("ingress lost after parse: %+v", cfg.Ingress)
 	}
-	if cfg.Ingress.MaxBodyBytes != 1048576 || cfg.Ingress.MaxConcurrent != 2 {
+	if cfg.Ingress.MaxBodyBytes != 1048576 || cfg.Ingress.MaxConcurrent != 2 || cfg.Ingress.QueueWaitSeconds != 7 {
 		t.Fatalf("ingress limits lost after parse: %+v", cfg.Ingress)
 	}
 	invalid := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  unknown-field: true\n")
@@ -156,5 +156,22 @@ func TestEffectiveIngressKeyCachesAndReloadsChangedKeyFile(t *testing.T) {
 	}
 	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "after-failure" {
 		t.Fatalf("post-failure EffectiveIngressKey = %q, %v", got, errGet)
+	}
+}
+
+func TestEffectiveIngressQueueWait(t *testing.T) {
+	for _, tc := range []struct {
+		seconds int
+		want    time.Duration
+	}{
+		{seconds: 0, want: DefaultIngressQueueWaitSeconds * time.Second},
+		{seconds: 7, want: 7 * time.Second},
+		{seconds: -1, want: 0},
+	} {
+		cfg := &Config{}
+		cfg.Ingress.QueueWaitSeconds = tc.seconds
+		if got := cfg.EffectiveIngressQueueWait(); got != tc.want {
+			t.Errorf("EffectiveIngressQueueWait(%d) = %s, want %s", tc.seconds, got, tc.want)
+		}
 	}
 }

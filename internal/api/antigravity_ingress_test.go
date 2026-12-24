@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -1041,6 +1042,7 @@ func TestNativeIngressConcurrencyCapReturns503(t *testing.T) {
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
 	cfg.Ingress.MaxConcurrent = 1
+	cfg.Ingress.QueueWaitSeconds = -1
 	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-cap", "token-cap", antigravity.OAuthClientUnified))
 	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
@@ -1082,6 +1084,115 @@ func TestNativeIngressConcurrencyCapReturns503(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("post-release status=%d, want 200", resp.StatusCode)
 	}
+}
+
+func TestNativeIngressQueuesExcessRequests(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isNativeGenerationPath(r.URL.Path) {
+			started <- struct{}{}
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	cfg.Ingress.MaxConcurrent = 1
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-queue", "token-queue", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+	call := func(method string) int {
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:"+method, []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"Content-Type":      "application/json",
+		})
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	statuses := make(chan int, 2)
+	for range 2 {
+		go func() { statuses <- call("generateContent") }()
+	}
+	<-started
+	if len(started) != 0 {
+		t.Fatal("second generation request reached upstream above the cap")
+	}
+	close(release)
+	for range 2 {
+		if status := <-statuses; status != http.StatusOK {
+			t.Fatalf("generation status=%d, want 200 after queueing", status)
+		}
+	}
+}
+
+func TestNativeIngressConcurrencyGateQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate nativeIngressConcurrencyGate
+		ctx := context.Background()
+		if !gate.acquire(ctx, 1, 0) {
+			t.Fatal("first acquire must succeed")
+		}
+		if gate.acquire(ctx, 1, 0) {
+			t.Fatal("acquire without wait must fail at capacity")
+		}
+		start := time.Now()
+		if gate.acquire(ctx, 1, 5*time.Second) {
+			t.Fatal("acquire must fail once the wait expires")
+		}
+		if waited := time.Since(start); waited != 5*time.Second {
+			t.Fatalf("waited %s, want 5s", waited)
+		}
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancelledResult := make(chan bool, 1)
+		go func() { cancelledResult <- gate.acquire(cancelled, 1, time.Hour) }()
+		synctest.Wait()
+
+		order := make(chan int, 2)
+		for id := range 2 {
+			go func() {
+				if gate.acquire(ctx, 1, time.Hour) {
+					order <- id
+				}
+			}()
+			synctest.Wait()
+		}
+		cancel()
+		if <-cancelledResult {
+			t.Fatal("cancelled waiter must not acquire")
+		}
+		for want := range 2 {
+			gate.release()
+			if got := <-order; got != want {
+				t.Fatalf("slot granted to waiter %d, want %d", got, want)
+			}
+		}
+		gate.release()
+		if gate.active != 0 || len(gate.waiters) != 0 {
+			t.Fatalf("gate leaked: active=%d waiters=%d", gate.active, len(gate.waiters))
+		}
+	})
+}
+
+func TestNativeIngressConcurrencyGateRaisedLimitAdmitsWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate nativeIngressConcurrencyGate
+		ctx := context.Background()
+		gate.acquire(ctx, 1, 0)
+		waiter := make(chan bool, 1)
+		go func() { waiter <- gate.acquire(ctx, 1, time.Hour) }()
+		synctest.Wait()
+		if !gate.acquire(ctx, 3, 0) {
+			t.Fatal("acquire must succeed under the raised limit")
+		}
+		if !<-waiter {
+			t.Fatal("queued waiter must be admitted under the raised limit")
+		}
+	})
 }
 
 func TestNativeIngressMapsMiddlewareMaxBytesErrorTo413(t *testing.T) {

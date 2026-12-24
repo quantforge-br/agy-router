@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,33 +36,64 @@ const (
 
 // nativeIngressConcurrencyGate bounds simultaneous native ingress requests so
 // raw, decoded and recompressed request bodies cannot exhaust the container.
+// Excess requests wait in arrival order for a free slot.
 type nativeIngressConcurrencyGate struct {
-	mu     sync.Mutex
-	active int
+	mu      sync.Mutex
+	limit   int
+	active  int
+	waiters []chan struct{}
 }
 
-func (g *nativeIngressConcurrencyGate) tryAcquire(limit int) bool {
-	if g == nil {
+// acquire takes a slot, waiting up to wait for one to become free. It reports
+// whether the caller holds a slot and must release it.
+func (g *nativeIngressConcurrencyGate) acquire(ctx context.Context, limit int, wait time.Duration) bool {
+	ready := make(chan struct{})
+	g.mu.Lock()
+	g.limit = limit
+	g.waiters = append(g.waiters, ready)
+	g.grantLocked()
+	g.mu.Unlock()
+
+	select {
+	case <-ready:
 		return true
+	default:
 	}
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ready:
+			return true
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if limit > 0 && g.active >= limit {
+	if index := slices.Index(g.waiters, ready); index >= 0 {
+		g.waiters = slices.Delete(g.waiters, index, index+1)
 		return false
 	}
-	g.active++
+	// A slot was granted while the wait was ending; the caller owns it.
 	return true
 }
 
 func (g *nativeIngressConcurrencyGate) release() {
-	if g == nil {
-		return
-	}
 	g.mu.Lock()
-	if g.active > 0 {
-		g.active--
+	defer g.mu.Unlock()
+	g.active--
+	g.grantLocked()
+}
+
+// grantLocked hands free slots to the oldest waiters. The caller must hold mu.
+func (g *nativeIngressConcurrencyGate) grantLocked() {
+	for len(g.waiters) > 0 && g.active < g.limit {
+		close(g.waiters[0])
+		g.waiters = slices.Delete(g.waiters, 0, 1)
+		g.active++
 	}
-	g.mu.Unlock()
 }
 
 func isAntigravityNativeIngressPath(path string) bool {
@@ -116,7 +148,13 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		writeNativeError(c, http.StatusServiceUnavailable, "native ingress unavailable while Home mode is enabled")
 		return
 	}
-	if !s.nativeIngressGate.tryAcquire(cfg.EffectiveIngressMaxConcurrent()) {
+	path := c.Request.URL.Path
+	limit := cfg.EffectiveIngressMaxConcurrent()
+	if !s.nativeIngressGate.acquire(c.Request.Context(), limit, cfg.EffectiveIngressQueueWait()) {
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		log.Warnf("antigravity ingress: at capacity path=%s limit=%d", path, limit)
 		c.Header("Retry-After", "1")
 		writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
 		return
@@ -124,7 +162,6 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	defer s.nativeIngressGate.release()
 
 	start := time.Now()
-	path := c.Request.URL.Path
 	body, errBody := readNativeIngressBody(c.Request, cfg.EffectiveIngressMaxBodyBytes())
 	if errBody != nil {
 		status := http.StatusBadRequest
