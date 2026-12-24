@@ -230,8 +230,8 @@ func TestNativeIngressForwardsRawRequestWithProfileHeaders(t *testing.T) {
 		"X-Agy-Ingress-Key": "ingress-secret",
 		"Content-Type":      "application/json",
 		"Authorization":     "Bearer local-cli-token",
-		"X-Agy-CLI-Version": "1.6.3",
-		"X-Agy-CLI-Cl":      "1050865876",
+		"X-Agy-CLI-Version": "1.6.4",
+		"X-Agy-CLI-Cl":      "1051926885",
 		"Connection":        "close",
 	})
 	body, _ := io.ReadAll(resp.Body)
@@ -1310,5 +1310,53 @@ func TestNativeIngressFallbackSkipsVerifiedCatalogWithoutRequestedModel(t *testi
 	mu.Unlock()
 	if seenAfter != 1 {
 		t.Fatalf("incapable account reached upstream: tokens=%v", tokens)
+	}
+}
+
+func TestNativeIngressRoutesEachReleaseToItsOwnAccounts(t *testing.T) {
+	agents := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agents <- r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	accounts := map[string]string{
+		antigravity.PreviousApprovedCLIVersion: "auth-previous",
+		antigravity.ApprovedCLIVersion:         "auth-current",
+	}
+	auths := make([]*coreauth.Auth, 0, len(accounts))
+	profiles := make(map[string]antigravity.ClientProfile, len(accounts))
+	for version, id := range accounts {
+		profile, errProfile := antigravity.NewClientProfile(id, id+"@example.com", true, time.Now())
+		if errProfile != nil {
+			t.Fatal(errProfile)
+		}
+		if profile, errProfile = profile.WithRelease(version, time.Now()); errProfile != nil {
+			t.Fatal(errProfile)
+		}
+		auth := ingressTestAuth(t, id, "token-"+id, antigravity.OAuthClientUnified)
+		auth.Metadata["client_profile"] = profile
+		auths = append(auths, auth)
+		profiles[version] = profile
+	}
+	router := newIngressTestServer(t, cfg, newIngressTestManager(t, cfg, auths...), upstream.URL, nil)
+	defer router.Close()
+	for version, profile := range profiles {
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"X-Agy-CLI-Version": profile.CLIVersion,
+			"X-Agy-CLI-Cl":      profile.CL,
+			"X-Agy-Pin-SHA256":  profile.PinnedReleaseSHA256,
+		})
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Agy-Account-Id") != accounts[version] {
+			t.Fatalf("%s: status=%d account=%q body=%s", version, resp.StatusCode, resp.Header.Get("X-Agy-Account-Id"), body)
+		}
+		if got := <-agents; got != profile.UserAgent() {
+			t.Fatalf("%s: upstream User-Agent=%q want %q", version, got, profile.UserAgent())
+		}
 	}
 }

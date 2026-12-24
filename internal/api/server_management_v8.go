@@ -65,6 +65,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/credentials/refresh", s.mgmt.RefreshAuthFiles)
 	v8.POST("/credentials/verify", s.mgmt.VerifyAuthFileV8)
 	v8.POST("/credentials/backfill-profiles", s.mgmt.BackfillAntigravityProfilesV8)
+	v8.POST("/credentials/migrate-profiles", s.mgmt.MigrateAntigravityProfilesV8)
 	v8.POST("/oauth/import", s.mgmt.ImportOAuthV8)
 	v8.GET("/oauth/auth-url", s.mgmt.StartOAuthV8)
 	v8.POST("/oauth/auth-url", s.mgmt.StartOAuthV8)

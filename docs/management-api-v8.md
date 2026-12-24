@@ -188,6 +188,8 @@ retain the corresponding business operation's fields.
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
 | `/credentials/refresh` | POST | Refresh credentials. |
+| `/credentials/backfill-profiles` | POST | Assign a `client_profile` to Antigravity accounts that have no valid one. |
+| `/credentials/migrate-profiles` | POST | Move the `client_profile` of the listed Antigravity accounts to another approved CLI release. |
 | `/credentials/verify` | POST | Run an operator-triggered, account-pinned inference verification using an isolated session and minimal 1-token prompt. |
 | `/oauth/import?provider=vertex` | POST | Import a Vertex service account using a multipart `file` upload. |
 | `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery and optional `verify` opt-in). |
@@ -204,6 +206,12 @@ retain the corresponding business operation's fields.
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
 ## Credential model aliases
+
+`POST /credentials/migrate-profiles` takes `{"ids":["<id>"],"cli_version":"<version>"}`.
+It changes the CLI version, changelist, and release digest together and preserves
+the installation IDs, profile ID, and OAuth client. Unlisted accounts are not
+changed; to roll back, send the previous version. The response lists `updated`,
+`unchanged`, and `failed` accounts, with status 409 when any account failed.
 
 `POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
 array of objects or `null`. The canonical field takes precedence over the legacy

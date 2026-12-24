@@ -84,6 +84,69 @@ func (m *Manager) BackfillAntigravityProfiles(ctx context.Context) (int, []strin
 	return len(updatedIDs), updatedIDs, firstErr
 }
 
+// AntigravityProfileMigration reports the outcome of a profile release migration.
+type AntigravityProfileMigration struct {
+	Updated   []string          `json:"updated"`
+	Unchanged []string          `json:"unchanged"`
+	Failed    map[string]string `json:"failed"`
+}
+
+// MigrateAntigravityProfiles moves the client_profile of the given accounts to
+// another approved CLI release, preserving each account's device identity. Only
+// the listed accounts are touched, so a release can be rolled out gradually and
+// rolled back by migrating to the previous version.
+func (m *Manager) MigrateAntigravityProfiles(ctx context.Context, ids []string, version string) AntigravityProfileMigration {
+	result := AntigravityProfileMigration{Updated: []string{}, Unchanged: []string{}, Failed: map[string]string{}}
+	if m == nil {
+		return result
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now().UTC()
+	version = strings.TrimSpace(version)
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		candidate, okAuth := m.GetByID(id)
+		if !okAuth || candidate == nil || !strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
+			result.Failed[id] = "antigravity account not found"
+			continue
+		}
+		_, committed, errModify := m.Modify(ctx, candidate.ID, candidate.RegistrationEpoch, func(current *Auth) error {
+			if current == nil {
+				return errors.New("account no longer exists")
+			}
+			profile, okProfile := antigravity.ProfileForMetadata(current.Metadata)
+			if !okProfile {
+				return errors.New("account has no valid client_profile")
+			}
+			if profile.CLIVersion == version {
+				return errAntigravityProfileUnchanged
+			}
+			migrated, errRelease := profile.WithRelease(version, now)
+			if errRelease != nil {
+				return errRelease
+			}
+			return setClientProfileMetadata(current, migrated)
+		})
+		switch {
+		case errors.Is(errModify, errAntigravityProfileUnchanged):
+			result.Unchanged = append(result.Unchanged, id)
+		case errModify != nil:
+			result.Failed[id] = errModify.Error()
+		case !committed:
+			result.Failed[id] = "account changed concurrently"
+		default:
+			result.Updated = append(result.Updated, id)
+		}
+	}
+	return result
+}
+
 func profileOAuthClientMatches(profile antigravity.ClientProfile, unified bool) bool {
 	if unified {
 		return profile.OAuthClient == antigravity.OAuthClientUnified

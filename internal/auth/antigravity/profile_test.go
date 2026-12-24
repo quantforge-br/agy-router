@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func TestNewClientProfileIsValidUniqueAndMatchesOfficialUA(t *testing.T) {
 	if first.OAuthClient != OAuthClientUnified || second.OAuthClient != OAuthClientConsumer {
 		t.Fatalf("oauth_client = %q/%q", first.OAuthClient, second.OAuthClient)
 	}
-	const wantUA = "antigravity/cli/1.6.3 (aidev_client; os_type=linux; arch=amd64; cl=1050865876; auth_method=consumer)"
+	const wantUA = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
 	if got := first.UserAgent(); got != wantUA {
 		t.Fatalf("UserAgent = %q, want %q", got, wantUA)
 	}
@@ -110,5 +111,76 @@ func TestClientProfileUserAgentRequiresValidProfile(t *testing.T) {
 	profile.Family = ""
 	if ua, ok := ClientProfileUserAgent(map[string]any{"client_profile": profile}); ok || ua != "" {
 		t.Fatalf("ClientProfileUserAgent accepted invalid profile: %q", ua)
+	}
+}
+
+func TestClientProfileWithReleasePreservesDeviceIdentity(t *testing.T) {
+	created := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	upgraded := created.Add(24 * time.Hour)
+	current, errProfile := NewClientProfile("auth-a", "a@example.com", true, created)
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	previous, errPrevious := current.WithRelease(PreviousApprovedCLIVersion, created)
+	if errPrevious != nil {
+		t.Fatalf("WithRelease(previous): %v", errPrevious)
+	}
+	if errValidate := previous.Validate(); errValidate != nil {
+		t.Fatalf("previous release must stay approved: %v", errValidate)
+	}
+	const previousUA = "antigravity/cli/1.6.3 (aidev_client; os_type=linux; arch=amd64; cl=1050865876; auth_method=consumer)"
+	if got := previous.UserAgent(); got != previousUA {
+		t.Fatalf("previous UserAgent = %q, want %q", got, previousUA)
+	}
+
+	migrated, errMigrate := previous.WithRelease(ApprovedCLIVersion, upgraded)
+	if errMigrate != nil {
+		t.Fatalf("WithRelease(current): %v", errMigrate)
+	}
+	if errValidate := migrated.Validate(); errValidate != nil {
+		t.Fatalf("migrated profile invalid: %v", errValidate)
+	}
+	want := previous
+	want.CLIVersion = ApprovedCLIVersion
+	want.CL = ApprovedCLIChangelist
+	want.PinnedReleaseSHA256 = ApprovedReleaseSHA256
+	want.UpdatedAt = upgraded.Format(time.RFC3339)
+	if migrated != want {
+		t.Fatalf("migration changed device identity:\n got %+v\nwant %+v", migrated, want)
+	}
+}
+
+func TestClientProfileWithReleaseRejectsUnknownOrUnpinnedRelease(t *testing.T) {
+	profile, errProfile := NewClientProfile("auth-a", "a@example.com", false, time.Now())
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	for _, version := range []string{"", "9.9.9", LegacyApprovedCLIVersion} {
+		if _, errRelease := profile.WithRelease(version, time.Now()); !errors.Is(errRelease, ErrUnapprovedCLIRelease) {
+			t.Fatalf("WithRelease(%q) error = %v, want ErrUnapprovedCLIRelease", version, errRelease)
+		}
+	}
+}
+
+func TestClientProfileValidateRejectsMixedReleaseIdentity(t *testing.T) {
+	profile, errProfile := NewClientProfile("auth-a", "a@example.com", false, time.Now())
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	mixedDigest := profile
+	mixedDigest.PinnedReleaseSHA256 = PreviousApprovedReleaseSHA256
+	mixedChangelist := profile
+	mixedChangelist.CL = PreviousApprovedCLIChangelist
+	previousWithCurrentDigest := profile
+	previousWithCurrentDigest.CLIVersion = PreviousApprovedCLIVersion
+	previousWithCurrentDigest.CL = PreviousApprovedCLIChangelist
+	for name, candidate := range map[string]ClientProfile{
+		"current release with previous digest":     mixedDigest,
+		"current release with previous changelist": mixedChangelist,
+		"previous release with current digest":     previousWithCurrentDigest,
+	} {
+		if errValidate := candidate.Validate(); errValidate == nil {
+			t.Fatalf("%s accepted", name)
+		}
 	}
 }

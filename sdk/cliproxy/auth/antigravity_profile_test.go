@@ -262,3 +262,88 @@ func TestBackfillAntigravityProfilesConcurrentDoesNotOverwrite(t *testing.T) {
 		t.Fatalf("profile changed after concurrent backfill: %+v vs %+v", finalProfile, first)
 	}
 }
+
+func TestMigrateAntigravityProfilesMovesOnlyListedAccounts(t *testing.T) {
+	store := &profileTestStore{}
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	ctx := context.Background()
+	original := make(map[string]antigravity.ClientProfile)
+	for _, id := range []string{"ag-canary", "ag-waiting"} {
+		profile, errProfile := antigravity.NewClientProfile(id, id+"@example.com", true, time.Now())
+		if errProfile != nil {
+			t.Fatal(errProfile)
+		}
+		profile, errProfile = profile.WithRelease(antigravity.PreviousApprovedCLIVersion, time.Now())
+		if errProfile != nil {
+			t.Fatal(errProfile)
+		}
+		original[id] = profile
+		if _, errRegister := manager.Register(ctx, &Auth{
+			ID: id, Provider: "antigravity", FileName: id + ".json", Status: StatusActive,
+			Attributes: map[string]string{AttributePath: "/tmp/" + id + ".json"},
+			Metadata: map[string]any{
+				"type": "antigravity", "email": id + "@example.com", "access_token": "token", "refresh_token": "refresh",
+				"oauth_client": antigravity.OAuthClientUnified, "client_profile": profile,
+			},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	if _, errRegister := manager.Register(ctx, &Auth{ID: "other", Provider: "gemini", FileName: "other.json", Status: StatusActive}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	profileOf := func(id string) antigravity.ClientProfile {
+		t.Helper()
+		auth, okAuth := manager.GetByID(id)
+		if !okAuth {
+			t.Fatalf("auth %s missing", id)
+		}
+		profile, okProfile := antigravity.ProfileForMetadata(auth.Metadata)
+		if !okProfile {
+			t.Fatalf("auth %s has no valid profile", id)
+		}
+		return profile
+	}
+
+	// Startup backfill must leave accounts on the previous release untouched.
+	if updated, ids, errBackfill := manager.BackfillAntigravityProfiles(ctx); errBackfill != nil || updated != 0 {
+		t.Fatalf("backfill rewrote previous-release profiles: updated=%d ids=%v err=%v", updated, ids, errBackfill)
+	}
+
+	result := manager.MigrateAntigravityProfiles(ctx, []string{"ag-canary", "ag-canary", "other", "missing"}, antigravity.ApprovedCLIVersion)
+	if len(result.Updated) != 1 || result.Updated[0] != "ag-canary" || len(result.Unchanged) != 0 || len(result.Failed) != 2 {
+		t.Fatalf("migration result = %+v", result)
+	}
+	migrated := profileOf("ag-canary")
+	if migrated.CLIVersion != antigravity.ApprovedCLIVersion || migrated.CL != antigravity.ApprovedCLIChangelist ||
+		migrated.PinnedReleaseSHA256 != antigravity.ApprovedReleaseSHA256 {
+		t.Fatalf("migrated profile = %+v", migrated)
+	}
+	before := original["ag-canary"]
+	if migrated.InstallationID != before.InstallationID || migrated.InstallationUUID != before.InstallationUUID ||
+		migrated.ProfileID != before.ProfileID || migrated.OAuthClient != before.OAuthClient || migrated.GeneratedAt != before.GeneratedAt {
+		t.Fatalf("device identity changed:\n got %+v\nwant %+v", migrated, before)
+	}
+	if got := profileOf("ag-waiting"); got != original["ag-waiting"] {
+		t.Fatalf("unlisted account changed: %+v", got)
+	}
+	saved, _ := antigravity.ProfileForMetadata(store.saved["ag-canary"].Metadata)
+	if saved.CLIVersion != antigravity.ApprovedCLIVersion {
+		t.Fatalf("migration was not persisted: %+v", saved)
+	}
+
+	if again := manager.MigrateAntigravityProfiles(ctx, []string{"ag-canary"}, antigravity.ApprovedCLIVersion); len(again.Unchanged) != 1 || len(again.Updated) != 0 {
+		t.Fatalf("repeated migration = %+v", again)
+	}
+	if unknown := manager.MigrateAntigravityProfiles(ctx, []string{"ag-canary"}, "9.9.9"); len(unknown.Failed) != 1 {
+		t.Fatalf("unknown release accepted: %+v", unknown)
+	}
+	if rollback := manager.MigrateAntigravityProfiles(ctx, []string{"ag-canary"}, antigravity.PreviousApprovedCLIVersion); len(rollback.Updated) != 1 {
+		t.Fatalf("rollback = %+v", rollback)
+	}
+	restored := profileOf("ag-canary")
+	restored.UpdatedAt = before.UpdatedAt
+	if restored != before {
+		t.Fatalf("rollback profile = %+v, want %+v", restored, before)
+	}
+}
