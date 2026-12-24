@@ -20,6 +20,9 @@ const (
 	// DefaultIngressQueueWaitSeconds bounds how long a request waits for a free
 	// slot before it is rejected. Queued requests have not read their body yet.
 	DefaultIngressQueueWaitSeconds = 30
+	// IngressTelemetryMaxConcurrent caps in-flight telemetry requests. They can
+	// take many seconds, so they use their own slots and never displace generation.
+	IngressTelemetryMaxConcurrent = 2
 	// IngressKeyEnv and IngressKeyFileEnv override the configured ingress key.
 	IngressKeyEnv     = "AGY_INGRESS_KEY"
 	IngressKeyFileEnv = "AGY_INGRESS_KEY_FILE"
@@ -40,7 +43,8 @@ type IngressConfig struct {
 	Pool []string `yaml:"pool,omitempty" json:"pool,omitempty"`
 	// MaxBodyBytes caps raw and decoded request bodies (default 64 MiB).
 	MaxBodyBytes int64 `yaml:"max-body-bytes,omitempty" json:"max-body-bytes,omitempty"`
-	// MaxConcurrent caps simultaneous native ingress requests (default 4).
+	// MaxConcurrent caps simultaneous native ingress requests other than
+	// telemetry (default 4).
 	MaxConcurrent int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
 	// QueueWaitSeconds bounds the wait for a free slot (default 30). Negative
 	// values reject excess requests immediately.

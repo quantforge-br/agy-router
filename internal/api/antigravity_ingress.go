@@ -149,8 +149,11 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		return
 	}
 	path := c.Request.URL.Path
-	limit := cfg.EffectiveIngressMaxConcurrent()
-	if !s.nativeIngressGate.acquire(c.Request.Context(), limit, cfg.EffectiveIngressQueueWait()) {
+	gate, limit := &s.nativeIngressGate, cfg.EffectiveIngressMaxConcurrent()
+	if isNativeTelemetryPath(path) {
+		gate, limit = &s.nativeIngressTelemetryGate, config.IngressTelemetryMaxConcurrent
+	}
+	if !gate.acquire(c.Request.Context(), limit, cfg.EffectiveIngressQueueWait()) {
 		if c.Request.Context().Err() != nil {
 			return
 		}
@@ -159,7 +162,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
 		return
 	}
-	defer s.nativeIngressGate.release()
+	defer gate.release()
 
 	start := time.Now()
 	body, errBody := readNativeIngressBody(c.Request, cfg.EffectiveIngressMaxBodyBytes())
@@ -697,6 +700,11 @@ type nativeWriteOutcome struct {
 	completed   bool
 	upstreamErr error
 	clientErr   error
+}
+
+// isNativeTelemetryPath matches reporting methods such as recordTrajectoryAnalytics.
+func isNativeTelemetryPath(path string) bool {
+	return strings.Contains(path, ":record")
 }
 
 func isNativeGenerationPath(path string) bool {

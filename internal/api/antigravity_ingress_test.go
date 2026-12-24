@@ -1086,7 +1086,7 @@ func TestNativeIngressConcurrencyCapReturns503(t *testing.T) {
 	}
 }
 
-func TestNativeIngressQueuesExcessRequests(t *testing.T) {
+func TestNativeIngressQueuesGenerationAndIsolatesTelemetry(t *testing.T) {
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1118,6 +1118,10 @@ func TestNativeIngressQueuesExcessRequests(t *testing.T) {
 		go func() { statuses <- call("generateContent") }()
 	}
 	<-started
+	// Generation is saturated, yet telemetry still gets through.
+	if status := call("recordTrajectoryAnalytics"); status != http.StatusOK {
+		t.Fatalf("telemetry status=%d while generation is saturated, want 200", status)
+	}
 	if len(started) != 0 {
 		t.Fatal("second generation request reached upstream above the cap")
 	}

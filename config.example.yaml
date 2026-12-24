@@ -215,8 +215,9 @@ ingress:
   pool: []
   # Maximum raw or decoded request body size (default 67108864 = 64 MiB).
   max-body-bytes: 67108864
-  # Maximum simultaneous native ingress requests (default 4). Each request
-  # can hold about three times max-body-bytes, so size container memory to match.
+  # Maximum simultaneous native ingress requests (default 4). Telemetry uses two
+  # additional slots of its own. Each request can hold about three times
+  # max-body-bytes, so size container memory to match.
   max-concurrent: 4
   # Seconds an excess request waits for a free slot (default 30) before it
   # receives HTTP 503 with Retry-After. Use -1 to reject immediately.
