@@ -63,6 +63,7 @@ type Server struct {
 	tunnelHub                  *wstunnel.Hub
 	nativeIngressGate          nativeIngressConcurrencyGate
 	nativeIngressTelemetryGate nativeIngressConcurrencyGate
+	nativeIngressAffinity      nativeIngressAffinityState
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex

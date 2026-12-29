@@ -1360,3 +1360,131 @@ func TestNativeIngressRoutesEachReleaseToItsOwnAccounts(t *testing.T) {
 		}
 	}
 }
+
+func ingressOKUpstream(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"ok":true}`)
+}
+
+func postIngress(t *testing.T, router *httptest.Server, path, clientID, body string) (int, string) {
+	t.Helper()
+	resp := doIngressRequest(t, router.URL, http.MethodPost, path, []byte(body), map[string]string{
+		"X-Agy-Ingress-Key": "ingress-secret",
+		"Content-Type":      "application/json",
+		"X-Agy-Client-Id":   clientID,
+	})
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, resp.Header.Get("X-Agy-Account-Id")
+}
+
+func TestNativeIngressKeepsClientSessionRPCsOnOneAccount(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(ingressOKUpstream))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg,
+		ingressTestAuth(t, "session-a", "token-session-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "session-b", "token-session-b", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "session-c", "token-session-c", antigravity.OAuthClientUnified),
+	)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	const clientID = "client-session-continuity"
+	_, owner := postIngress(t, router, "/v1internal:loadCodeAssist", clientID, `{"metadata":{"ideType":"ANTIGRAVITY"}}`)
+	if owner == "" {
+		t.Fatal("first control-plane call did not select an account")
+	}
+	steps := []struct {
+		path string
+		body string
+	}{
+		{"/v1internal:fetchAvailableModels", `{"project":"aicode-consumers"}`},
+		{"/v1internal:retrieveUserQuotaSummary", `{"project":"aicode-consumers"}`},
+		{"/v1internal:fetchUserInfo", `{"project":"aicode-consumers"}`},
+		{"/v1internal:streamGenerateContent", `{"model":"gemini-helium-high","request":{"sessionId":"sess-1","labels":{"cascade_id":"cascade-1","trajectory_id":"traj-1"}}}`},
+		{"/v1internal:writeTrajectoryAcls", `{"trajectoryId":"traj-1"}`},
+		{"/v1internal:recordTrajectoryAnalytics", `{"trajectory":{"trajectoryId":"traj-1"},"metadata":{}}`},
+	}
+	for _, step := range steps {
+		status, account := postIngress(t, router, step.path, clientID, step.body)
+		if status != http.StatusOK {
+			t.Fatalf("%s status=%d, want 200", step.path, status)
+		}
+		if account != owner {
+			t.Fatalf("%s used account %q, want session owner %q", step.path, account, owner)
+		}
+	}
+}
+
+func TestNativeIngressTrajectoryRPCsFollowGeneratorAccount(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(ingressOKUpstream))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg,
+		ingressTestAuth(t, "traj-a", "token-traj-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "traj-b", "token-traj-b", antigravity.OAuthClientUnified),
+	)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	const clientID = "client-trajectory-first"
+	status, owner := postIngress(t, router, "/v1internal:streamGenerateContent", clientID,
+		`{"model":"gemini-helium-high","request":{"sessionId":"traj-sess","labels":{"cascade_id":"traj-cascade","trajectory_id":"traj-first"}}}`)
+	if status != http.StatusOK || owner == "" {
+		t.Fatalf("generation status=%d owner=%q", status, owner)
+	}
+	for _, step := range []struct {
+		path string
+		body string
+	}{
+		{"/v1internal:writeTrajectoryAcls", `{"trajectoryId":"traj-first"}`},
+		{"/v1internal:recordTrajectoryAnalytics", `{"trajectory":{"trajectoryId":"traj-first"},"metadata":{}}`},
+		{"/v1internal:loadCodeAssist", `{"metadata":{"ideType":"ANTIGRAVITY"}}`},
+	} {
+		status, account := postIngress(t, router, step.path, clientID, step.body)
+		if status != http.StatusOK || account != owner {
+			t.Fatalf("%s status=%d account=%q, want %q", step.path, status, account, owner)
+		}
+	}
+}
+
+func TestNativeIngressTOSViolationArmsPoolPause(t *testing.T) {
+	var hits atomic.Int32
+	const tosBody = `{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{}}]}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, tosBody)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	cfg.Antigravity.TOSPauseWindow = "1h"
+	manager := newIngressTestManager(t, cfg,
+		ingressTestAuth(t, "tos-a", "token-tos-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "tos-b", "token-tos-b", antigravity.OAuthClientUnified),
+	)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	first := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:streamGenerateContent?alt=sse",
+		[]byte(`{"model":"gemini-helium-high","request":{"sessionId":"tos-sess","labels":{"cascade_id":"tos-cascade"}}}`),
+		map[string]string{"X-Agy-Ingress-Key": "ingress-secret", "Content-Type": "application/json", "X-Agy-Client-Id": "tos-client"})
+	firstBody, _ := io.ReadAll(first.Body)
+	_ = first.Body.Close()
+	if first.StatusCode != http.StatusForbidden || !strings.Contains(string(firstBody), "TOS_VIOLATION") {
+		t.Fatalf("first status=%d body=%s", first.StatusCode, firstBody)
+	}
+	second := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist",
+		[]byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`),
+		map[string]string{"X-Agy-Ingress-Key": "ingress-secret", "Content-Type": "application/json", "X-Agy-Client-Id": "tos-client-2"})
+	secondBody, _ := io.ReadAll(second.Body)
+	_ = second.Body.Close()
+	if second.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(secondBody), "pool paused after TOS_VIOLATION") {
+		t.Fatalf("second status=%d body=%s, want pool pause 503", second.StatusCode, secondBody)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits=%d, want 1 (pool pause must stop sibling accounts)", hits.Load())
+	}
+}

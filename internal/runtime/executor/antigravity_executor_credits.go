@@ -1628,6 +1628,17 @@ func (e *AntigravityExecutor) applyAntigravityForbiddenState(cfg *config.Config,
 	}
 }
 
+// ApplyForbiddenResponseState performs executor-side bookkeeping for an
+// Antigravity 403 response received by a caller that owns its own HTTP request
+// path (the native ingress). It arms the optional pool-wide TOS pause and
+// releases idle transports so flagged connections are not reused.
+func (e *AntigravityExecutor) ApplyForbiddenResponseState(auth *cliproxyauth.Auth, body []byte) {
+	if e == nil {
+		return
+	}
+	e.applyAntigravityForbiddenState(e.cfg, auth, body)
+}
+
 func extractAntigravityInBandError(unwrappedPayload []byte) (ojson.Result, bool) {
 	if errorResult := ojson.GetBytesNoCopy(unwrappedPayload, "error"); errorResult.Exists() && errorResult.Type != ojson.Null {
 		return errorResult, true
