@@ -250,6 +250,29 @@ an explicit provider must match that state. Poll until the status is `ok` or
 `error`; `wait` means the login is still pending. Callback acceptance alone does
 not mean credential exchange and persistence have completed.
 
+### Assisted Antigravity unified migration
+
+`scripts/antigravity-unified-migrate.py` drives the targeted recovery flow for
+legacy Antigravity credential files. It reads `MANAGEMENT_PASSWORD` from the
+environment and accepts `--base-url` (or `AGY_ROUTER_MANAGEMENT_URL`):
+
+```bash
+export MANAGEMENT_PASSWORD=...
+scripts/antigravity-unified-migrate.py --list
+scripts/antigravity-unified-migrate.py --base-url https://agy.example.com --next
+# Optional: assign a dedicated egress proxy during the targeted login.
+scripts/antigravity-unified-migrate.py --base-url https://agy.example.com \
+  --name antigravity-old.json --proxy-url socks5://user:pass@203.0.113.10:1080
+```
+
+For each target the script prints the official unified authorization URL,
+waits for the operator to paste the full `http://localhost:51121/auth/callback?...`
+URL from the browser, submits it to `/oauth/callback`, polls
+`/oauth/status?state=...`, and verifies that the same credential file reports
+`oauth_client: unified`. Use `--all` to walk active legacy credentials
+sequentially or `--callback-url` for scripted single-account callbacks. The
+router rejects a login from a different Google account than the target file.
+
 Import uses `POST /v8/management/oauth/import?provider=vertex`. The `provider`
 query parameter is required; Vertex is currently the supported import provider.
 
