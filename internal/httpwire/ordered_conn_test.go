@@ -109,6 +109,36 @@ func TestOrderedRequestConnPreservesChunkedBodyAndReordersNextRequest(t *testing
 	}
 }
 
+func TestTrailingHeaderConnMovesAcceptEncodingLast(t *testing.T) {
+	t.Parallel()
+
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	conn := NewTrailingHeaderConn(client, "Accept-Encoding")
+	input := "POST /v1internal:generateContent HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nUser-Agent: antigravity/1.6.4\r\nContent-Length: 2\r\nAccept-Encoding: gzip\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nX-Aicode-Account-Track: consumer\r\n\r\n{}"
+	want := "POST /v1internal:generateContent HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nUser-Agent: antigravity/1.6.4\r\nContent-Length: 2\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nX-Aicode-Account-Track: consumer\r\nAccept-Encoding: gzip\r\n\r\n{}"
+	readDone := make(chan []byte, 1)
+	go func() {
+		got := make([]byte, len(want))
+		_, _ = io.ReadFull(server, got)
+		readDone <- got
+	}()
+	if written, errWrite := conn.Write([]byte(input)); errWrite != nil || written != len(input) {
+		t.Fatalf("write = (%d, %v), want %d", written, errWrite, len(input))
+	}
+	select {
+	case got := <-readDone:
+		if !bytes.Equal(got, []byte(want)) {
+			t.Fatalf("wire bytes differ\n got: %q\nwant: %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out reading trailing-header request bytes")
+	}
+}
+
 type partialErrorConn struct {
 	bytes.Buffer
 	failLimit int

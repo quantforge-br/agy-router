@@ -285,6 +285,8 @@ func TestNativeIngressLegacyAccountOmitsAccountTrackAndGzipsLargeStream(t *testi
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
+	gzipMinBytes := 4096
+	cfg.Antigravity.GzipRequestMinBytes = &gzipMinBytes
 	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-legacy", "token-legacy", antigravity.OAuthClientConsumer))
 	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
 	defer router.Close()
@@ -319,6 +321,39 @@ func TestNativeIngressLegacyAccountOmitsAccountTrackAndGzipsLargeStream(t *testi
 	}
 	if req.Header.Get("User-Agent") != (&antigravity.ClientProfile{CLIVersion: antigravity.ApprovedCLIVersion, CL: antigravity.ApprovedCLIChangelist, OSType: antigravity.ApprovedCLIOS, Arch: antigravity.ApprovedCLIArch, AuthMethod: antigravity.ApprovedCLIAuthMethod}).UserAgent() {
 		t.Fatalf("legacy UA=%q", req.Header.Get("User-Agent"))
+	}
+}
+
+func TestNativeIngressDefaultKeepsLargeStreamUncompressed(t *testing.T) {
+	capturedBody := make(chan []byte, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if enc := r.Header.Get("Content-Encoding"); enc != "" {
+			t.Errorf("default request unexpectedly compressed: Content-Encoding=%q", enc)
+		}
+		capturedBody <- raw
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-default-gzip", "token-default-gzip", antigravity.OAuthClientUnified))
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	large := bytes.Repeat([]byte("a"), 8192)
+	payload := []byte(fmt.Sprintf(`{"model":"gemini-4-neon-high","request":{"contents":[{"role":"user","parts":[{"text":"%s"}]}],"sessionId":"s-default-gzip"}}`, string(large)))
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:streamGenerateContent?alt=sse", payload, map[string]string{
+		"X-Agy-Ingress-Key": "ingress-secret",
+		"Content-Type":      "application/json",
+	})
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, respBody)
+	}
+	if raw := <-capturedBody; !bytes.Equal(raw, payload) {
+		t.Fatalf("default body changed: got %d bytes want %d", len(raw), len(payload))
 	}
 }
 

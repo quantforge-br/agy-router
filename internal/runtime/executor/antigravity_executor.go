@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
@@ -315,8 +317,81 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	// Official agy offers ALPN http/1.1 (never h2) on Cloud Code, AICode and
 	// OAuth hosts.
 	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	installAntigravityOrderedTLS(clone)
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
+}
+
+// installAntigravityOrderedTLS wraps the TLS connection so outbound HTTP/1.1
+// requests put Accept-Encoding last, matching the native agy wire order.
+// The standard net/http transport only appends Accept-Encoding after regular
+// headers when it adds the header itself; Antigravity sets it explicitly to
+// keep raw response compression available to the ingress caller, so the
+// connection rewriter restores the native ordering. Existing custom TLS
+// dialers (for example HTTPS proxies or embedder-provided mTLS transports) are
+// preserved untouched.
+func installAntigravityOrderedTLS(clone *http.Transport) {
+	if clone == nil || clone.DialTLSContext != nil || clone.DialTLS != nil {
+		return
+	}
+	dialContext := clone.DialContext
+	if dialContext == nil {
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		dialContext = dialer.DialContext
+	}
+	handshakeTimeout := clone.TLSHandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = 10 * time.Second
+	}
+	clone.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		rawConn, errDial := dialContext(ctx, network, addr)
+		if errDial != nil {
+			return nil, errDial
+		}
+		host, _, errSplit := net.SplitHostPort(addr)
+		if errSplit != nil {
+			_ = rawConn.Close()
+			return nil, errSplit
+		}
+		var tlsConfig *tls.Config
+		if clone.TLSClientConfig != nil {
+			tlsConfig = clone.TLSClientConfig.Clone()
+		} else {
+			tlsConfig = &tls.Config{}
+		}
+		if tlsConfig.ServerName == "" {
+			tlsConfig.ServerName = host
+		}
+		tlsConn := tls.Client(rawConn, tlsConfig)
+		handshakeCtx := ctx
+		if handshakeTimeout > 0 {
+			var cancel context.CancelFunc
+			handshakeCtx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+			defer cancel()
+		}
+		if errHandshake := tlsConn.HandshakeContext(handshakeCtx); errHandshake != nil {
+			_ = rawConn.Close()
+			return nil, errHandshake
+		}
+		return &antigravityOrderedTLSConn{
+			Conn:    httpwire.NewTrailingHeaderConn(tlsConn, "Accept-Encoding"),
+			tlsConn: tlsConn,
+		}, nil
+	}
+}
+
+// antigravityOrderedTLSConn exposes the completed TLS state to net/http while
+// applying the ordered HTTP/1.1 header writer on the application data stream.
+type antigravityOrderedTLSConn struct {
+	net.Conn
+	tlsConn *tls.Conn
+}
+
+func (c *antigravityOrderedTLSConn) ConnectionState() tls.ConnectionState {
+	return c.tlsConn.ConnectionState()
 }
 
 // applyAntigravityPoolLimits configures connection pool parameters for Antigravity.

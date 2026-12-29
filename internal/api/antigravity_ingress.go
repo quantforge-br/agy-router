@@ -30,8 +30,11 @@ import (
 )
 
 const (
-	nativeIngressMaxErrorBytes      = 8 << 20
-	nativeIngressDefaultGzipBytes   = 4096
+	nativeIngressMaxErrorBytes = 8 << 20
+	// Official agy print and TUI modes do not gzip requests by default; runtime
+	// env/config (router: antigravity.gzip-request-min-bytes) opts in. -1 keeps
+	// the default wire behavior uncompressed until configured otherwise.
+	nativeIngressDefaultGzipBytes   = -1
 	nativeIngressAffinityTTL        = 2 * time.Hour
 	nativeIngressAffinityMaxEntries = 4096
 )

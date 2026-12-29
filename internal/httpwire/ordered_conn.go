@@ -28,9 +28,33 @@ func NewOrderedRequestConn(conn net.Conn, order RequestHeaderOrder) net.Conn {
 	return &orderedRequestConn{Conn: conn, order: order}
 }
 
+// NewTrailingHeaderConn wraps conn and moves the named request headers to the
+// end of the header block while preserving the relative order and casing of all
+// other headers. It is used for headers that the native Go transport appends
+// after the regular header map, such as Accept-Encoding.
+func NewTrailingHeaderConn(conn net.Conn, trailing ...string) net.Conn {
+	if conn == nil || len(trailing) == 0 {
+		return conn
+	}
+	names := make(map[string]struct{}, len(trailing))
+	for _, name := range trailing {
+		trimmed := strings.TrimSpace(name)
+		if trimmed != "" {
+			names[strings.ToLower(trimmed)] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return conn
+	}
+	return &orderedRequestConn{Conn: conn, trailing: names}
+}
+
 type orderedRequestConn struct {
 	net.Conn
 	order RequestHeaderOrder
+	// trailing contains lowercase header names that must be written after all
+	// other headers, preserving their relative order.
+	trailing map[string]struct{}
 
 	mu            sync.Mutex
 	header        []byte
@@ -104,7 +128,7 @@ func (c *orderedRequestConn) Write(p []byte) (int, error) {
 		c.header = nil
 		currentHeaderBytes := min(len(remaining), max(0, headerEnd-previousHeaderLength))
 
-		ordered, contentLength, chunked := orderRequestHeader(header, c.order)
+		ordered, contentLength, chunked := orderRequestHeader(header, c.order, c.trailing)
 		if _, errWrite := writeAll(c.Conn, ordered); errWrite != nil {
 			// All caller bytes were accepted into the wrapper before the transformed
 			// header write failed. Return the full input count with the terminal
@@ -122,7 +146,7 @@ func (c *orderedRequestConn) Write(p []byte) (int, error) {
 	return originalLength, nil
 }
 
-func orderRequestHeader(header []byte, order RequestHeaderOrder) ([]byte, int64, bool) {
+func orderRequestHeader(header []byte, order RequestHeaderOrder, trailing map[string]struct{}) ([]byte, int64, bool) {
 	lines := bytes.Split(header[:len(header)-len("\r\n\r\n")], []byte("\r\n"))
 	if len(lines) == 0 {
 		return header, 0, false
@@ -132,8 +156,11 @@ func orderRequestHeader(header []byte, order RequestHeaderOrder) ([]byte, int64,
 		return header, requestContentLength(lines[1:]), requestUsesChunkedEncoding(lines[1:])
 	}
 
-	desired := order(requestParts[0], requestParts[1])
-	if len(desired) == 0 {
+	var desired []string
+	if order != nil {
+		desired = order(requestParts[0], requestParts[1])
+	}
+	if len(desired) == 0 && len(trailing) == 0 {
 		return header, requestContentLength(lines[1:]), requestUsesChunkedEncoding(lines[1:])
 	}
 
@@ -160,6 +187,14 @@ func orderRequestHeader(header []byte, order RequestHeaderOrder) ([]byte, int64,
 	}
 	for index, line := range headerLines {
 		if !used[index] {
+			if headerLineInSet(line, trailing) {
+				continue
+			}
+			orderedLines = append(orderedLines, line)
+		}
+	}
+	for index, line := range headerLines {
+		if !used[index] && headerLineInSet(line, trailing) {
 			orderedLines = append(orderedLines, line)
 		}
 	}
@@ -176,6 +211,18 @@ func orderRequestHeader(header []byte, order RequestHeaderOrder) ([]byte, int64,
 func headerLineNamed(line []byte, name string) bool {
 	colon := bytes.IndexByte(line, ':')
 	return colon > 0 && strings.EqualFold(string(line[:colon]), name)
+}
+
+func headerLineInSet(line []byte, names map[string]struct{}) bool {
+	if len(names) == 0 {
+		return false
+	}
+	colon := bytes.IndexByte(line, ':')
+	if colon <= 0 {
+		return false
+	}
+	_, ok := names[strings.ToLower(string(line[:colon]))]
+	return ok
 }
 
 func isHTTPTokenChar(b byte) bool {
