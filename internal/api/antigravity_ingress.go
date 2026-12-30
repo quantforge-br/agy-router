@@ -307,6 +307,21 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		selectionHeaders = make(http.Header)
 	}
 	manager := s.handlers.AuthManager
+	pool := cfg.IngressPool()
+	accountRef := strings.TrimSpace(c.GetHeader(antigravity.SandboxAccountRefHeader))
+	pinnedAuth, errPinned := resolveNativeIngressPinnedAuth(manager, accountRef, pool)
+	if errPinned != nil {
+		status := nativeStatusFromError(errPinned)
+		if status == 0 {
+			status = http.StatusForbidden
+		}
+		writeNativeError(c, status, errPinned.Error())
+		return
+	}
+	pinnedAuthID := ""
+	if pinnedAuth != nil {
+		pinnedAuthID = pinnedAuth.ID
+	}
 	clientBindingBound := clientID != "" && nativeIngressClientBindingBound(manager, clientID)
 	if clientID != "" && strings.TrimSpace(selectionHeaders.Get("X-Session-ID")) == "" && statelessControl {
 		selectionHeaders.Set("X-Session-ID", "client:"+clientID)
@@ -321,6 +336,10 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		}
 		trajectoryOwnerAuthID = owner
 	}
+	if pinnedAuthID != "" && trajectoryOwnerAuthID != "" && trajectoryOwnerAuthID != pinnedAuthID {
+		writeNativeError(c, http.StatusConflict, "trajectory is pinned to a different Antigravity account than the selected sandbox")
+		return
+	}
 	preferredAuthID := ""
 	if trajectoryOwnerAuthID == "" {
 		switch {
@@ -334,7 +353,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 			preferredAuthID = s.latestNativeIngressClientAuth(clientID)
 		}
 	}
-	affinityBound := trajectoryOwnerAuthID != "" || clientBindingBound || bodySessionBound || headerHasSession
+	affinityBound := trajectoryOwnerAuthID != "" || pinnedAuthID != "" || clientBindingBound || bodySessionBound || headerHasSession
 	executor, okExec := manager.Executor("antigravity")
 	if !okExec || executor == nil {
 		writeNativeError(c, http.StatusServiceUnavailable, "antigravity executor unavailable")
@@ -354,7 +373,6 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		SourceFormat:    sdktranslator.FormatAntigravity,
 		Metadata:        selectionMetadata,
 	}
-	pool := cfg.IngressPool()
 	maxRetry := manager.MaxRetryCredentials()
 	maxAttempts := maxRetry
 	if strings.TrimSpace(trajectoryID) != "" && maxAttempts <= 0 {
@@ -420,7 +438,11 @@ selectionLoop:
 				}
 			}
 			var errSelect error
-			selected, errSelect = s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool, path, pinAssertion, preferredAuthID, trajectoryOwnerAuthID)
+			requiredAuthID := trajectoryOwnerAuthID
+			if requiredAuthID == "" {
+				requiredAuthID = pinnedAuthID
+			}
+			selected, errSelect = s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool, path, pinAssertion, preferredAuthID, requiredAuthID)
 			if errSelect != nil {
 				if pendingClaimRelease != nil {
 					pendingClaimRelease()
@@ -576,6 +598,10 @@ selectionLoop:
 				return
 			}
 			trajectoryOwnerAuthID = owner
+			if pinnedAuthID != "" && owner != pinnedAuthID {
+				writeNativeError(c, http.StatusConflict, "trajectory is pinned to a different Antigravity account than the selected sandbox")
+				return
+			}
 			if owner == selected.ID {
 				break
 			}
@@ -617,6 +643,10 @@ selectionLoop:
 			if retryAuth != nil {
 				if strings.TrimSpace(trajectoryID) != "" && retryAuth.ID != trajectoryOwnerAuthID {
 					writeNativeError(c, http.StatusConflict, nativeIngressTrajectoryUnavailableError(nil).Error())
+					return
+				}
+				if pinnedAuthID != "" && retryAuth.ID != pinnedAuthID {
+					writeNativeError(c, http.StatusConflict, "sandbox account cannot fail over to another Antigravity account")
 					return
 				}
 				if retryAuth.ID != selected.ID {
@@ -1090,6 +1120,48 @@ func nativeIngressRequiredAuthTried(manager *coreauth.Manager, tried map[string]
 		return nil, false
 	}
 	return requiredTried, true
+}
+
+func resolveNativeIngressPinnedAuth(manager *coreauth.Manager, accountRef string, pool []string) (*coreauth.Auth, error) {
+	accountRef = strings.ToLower(strings.TrimSpace(accountRef))
+	if accountRef == "" {
+		return nil, nil
+	}
+	if !antigravity.ValidSandboxAccountRef(accountRef) {
+		return nil, &coreauth.Error{
+			Code:       "invalid_sandbox_account_ref",
+			Message:    "invalid " + antigravity.SandboxAccountRefHeader,
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+	if manager == nil {
+		return nil, &coreauth.Error{Code: "auth_not_found", Message: "sandbox account not found in ingress pool", HTTPStatus: http.StatusForbidden}
+	}
+	var allowed map[string]struct{}
+	if len(pool) > 0 {
+		allowed = make(map[string]struct{}, len(pool))
+		for _, entry := range pool {
+			if trimmed := strings.ToLower(strings.TrimSpace(entry)); trimmed != "" {
+				allowed[trimmed] = struct{}{}
+			}
+		}
+	}
+	for _, auth := range manager.List() {
+		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			continue
+		}
+		if antigravity.SandboxAccountRef(auth.ID) != accountRef {
+			continue
+		}
+		if auth.Disabled || coreauth.HasAntigravityTOSViolation(auth) {
+			return nil, &coreauth.Error{Code: "auth_not_found", Message: "sandbox account is disabled", HTTPStatus: http.StatusForbidden}
+		}
+		if len(allowed) > 0 && !nativeAuthInPool(auth, allowed) {
+			return nil, &coreauth.Error{Code: "auth_not_found", Message: "sandbox account is not in the ingress pool", HTTPStatus: http.StatusForbidden}
+		}
+		return auth, nil
+	}
+	return nil, &coreauth.Error{Code: "auth_not_found", Message: "sandbox account not found in ingress pool", HTTPStatus: http.StatusForbidden}
 }
 
 func (s *Server) selectNativeIngressAuth(ctx context.Context, manager *coreauth.Manager, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, pool []string, path string, assertion nativePinAssertion, preferredAuthID string, requiredAuthID string) (*coreauth.Auth, error) {
