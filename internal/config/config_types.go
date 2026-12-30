@@ -361,6 +361,14 @@ type AntigravityConfig struct {
 	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
 	// false to preserve existing self-healing refresh behavior.
 	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
+
+	// RequireInferenceVerification keeps Antigravity credentials out of
+	// selection until they have completed a real inference response
+	// (POST /v8/management/credentials/verify). This prevents freshly
+	// onboarded accounts from serving user traffic before a TOS suspension
+	// or other account restriction is discovered. Defaults to true when the
+	// config is loaded; set false only for explicitly trusted test pools.
+	RequireInferenceVerification *bool `yaml:"require-inference-verification,omitempty" json:"require-inference-verification,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

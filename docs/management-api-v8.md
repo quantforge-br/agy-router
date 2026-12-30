@@ -243,6 +243,17 @@ after adoption via `POST /v8/management/credentials/verify` (`{"name":"<file>","
 The login response includes the authorization URL and a session `state` (plus `target_auth_id`
 when targeted). Use that state for status queries and cancellation.
 
+Antigravity credentials are excluded from normal selection until they complete a
+real inference response (`inference_verified: true`) while
+`oauth.providers.antigravity.require-inference-verification` is enabled (the
+default). New or re-authenticated Antigravity accounts therefore remain idle
+until an operator runs `POST /v8/management/credentials/verify`, which detects
+TOS suspensions that token refresh and catalog RPCs do not surface. Targeted
+Antigravity recovery and re-login preserve the existing `client_profile`
+identity (`profile_id`, `installation_id`, `installation_uuid`, `generated_at`)
+and retain `disabled` / `TOS_VIOLATION` metadata instead of silently clearing
+them.
+
 Callbacks accept `provider`, `state`, `code`, and `error` as GET query parameters
 or POST JSON fields. POST also accepts `redirect_url` containing the complete
 callback URL. If `provider` is omitted, it is inferred from the pending state;
@@ -409,6 +420,12 @@ Parameter rules and response semantics:
 - Requests already in flight are unaffected and cannot restore a released
   binding; subsequent requests for released sessions re-select under current
   priorities.
+- Established Antigravity conversations stay pinned to their bound credential;
+  quota or auth failures return `session_auth_unavailable` /
+  `session_auth_retry` instead of silently moving the trajectory to another
+  account. The native ingress trajectory pin is separate from session-affinity
+  bindings and is not removed by this endpoint; start a new conversation to
+  select another account.
 
 ## v0 compatibility
 

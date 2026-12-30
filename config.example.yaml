@@ -1438,6 +1438,8 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+      # require-inference-verification: true    # optional: keep Antigravity credentials out of selection until they complete a real
+                                                # inference response via POST /v8/management/credentials/verify (default true)
       # refresh-mode: proactive                 # lazy refreshes on demand instead of in the background
       # refresh-lead: 5m                        # optional lead before token expiry
       # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body

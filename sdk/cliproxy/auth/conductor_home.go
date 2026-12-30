@@ -1111,6 +1111,10 @@ func (m *Manager) pickNextViaHome(ctx context.Context, model string, opts clipro
 		selection.End("repeated_auth")
 		return nil, nil, "", repeatedHomeAuthError()
 	}
+	if m.requiresInferenceVerificationForAuth(selectionAuth) {
+		selection.End("antigravity_inference_verification_required")
+		return nil, nil, "", antigravityInferenceVerificationRequiredError()
+	}
 	auth := selection.CloneAuthForRoute(model)
 	executor := selection.Executor
 	provider := selection.Provider
@@ -1170,6 +1174,10 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		return nil, errRetained
 	}
 	if retainedOK {
+		if retainedAuth := retained.CloneAuth(); m.requiresInferenceVerificationForAuth(retainedAuth) {
+			retained.End("antigravity_inference_verification_required")
+			return nil, antigravityInferenceVerificationRequiredError()
+		}
 		if _, guarded := ctx.Value(homeAntigravityContinuationKey{}).(homeAntigravityContinuation); guarded {
 			retainedAuth := retained.CloneAuth()
 			if retainedAuth == nil {
@@ -1897,7 +1905,7 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	selectionModel := authSelectionModelFromOptions(opts, routeModel)
 	selectionModelKey := canonicalModelKey(selectionModel)
 	routeModelKey := canonicalModelKey(routeModel)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	registryRef := registry.GetGlobalRegistry()
 	now := time.Now()
 	refusedAuths := requestRefusedAuthsFromContext(ctx)

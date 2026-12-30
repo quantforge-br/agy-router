@@ -142,12 +142,13 @@ type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
 
 type authSelectionEligibility struct {
-	decisions                 bool
-	requiredKind              string
-	credentialPolicy          string
-	disallowFreeAuth          bool
-	requireImageGeneration    bool
-	globalImageGenDisabledAll bool
+	decisions                               bool
+	requiredKind                            string
+	credentialPolicy                        string
+	disallowFreeAuth                        bool
+	requireImageGeneration                  bool
+	globalImageGenDisabledAll               bool
+	requireAntigravityInferenceVerification bool
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -214,6 +215,41 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	return eligibility
 }
 
+// authSelectionEligibilityForRequest applies runtime provider policy on top of
+// the request-scoped eligibility derived from the context and options.
+func (m *Manager) authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	if m == nil {
+		return eligibility
+	}
+	if m.antigravitySelectionRequiresVerifiedInference() {
+		eligibility.requireAntigravityInferenceVerification = true
+	}
+	return eligibility
+}
+
+func (m *Manager) antigravitySelectionRequiresVerifiedInference() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return cfg != nil && cfg.Antigravity.RequireInferenceVerification != nil && *cfg.Antigravity.RequireInferenceVerification
+}
+
+func (m *Manager) requiresInferenceVerificationForAuth(auth *Auth) bool {
+	if !m.antigravitySelectionRequiresVerifiedInference() || auth == nil || auth.InferenceVerified {
+		return false
+	}
+	return canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "antigravity"
+}
+
+func (e authSelectionEligibility) requiresInferenceVerification(auth *Auth) bool {
+	if !e.requireAntigravityInferenceVerification || auth == nil || auth.InferenceVerified {
+		return false
+	}
+	return canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "antigravity"
+}
+
 func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 	if !e.requireImageGeneration || auth == nil {
 		return false
@@ -222,6 +258,14 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 		return mode == internalconfig.DisableImageGenerationAll
 	}
 	return e.globalImageGenDisabledAll
+}
+
+func antigravityInferenceVerificationRequiredError() *Error {
+	return &Error{
+		Code:       "antigravity_inference_verification_required",
+		Message:    "no inference-verified Antigravity credential is available; verify credentials with POST /v8/management/credentials/verify",
+		HTTPStatus: http.StatusServiceUnavailable,
+	}
 }
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
@@ -240,6 +284,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if e.disallowsForImageGeneration(auth) {
 		return false
 	}
+	if e.requiresInferenceVerification(auth) {
+		return false
+	}
 	return auth.allowsModelProtocol(model, e.decisions)
 }
 
@@ -249,7 +296,7 @@ func (m *Manager) DecisionsProvidersForModel(model string) []string {
 		return nil
 	}
 	reg := registry.GetGlobalRegistry()
-	eligibility := authSelectionEligibilityForRequest(nil, cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIDecisions})
+	eligibility := m.authSelectionEligibilityForRequest(nil, cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIDecisions})
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var providers []string
@@ -1536,6 +1583,9 @@ func (m *Manager) pickViaBuiltinScheduler(ctx context.Context, strategy schedule
 		return nil, false, nil
 	}
 	providerKey := strings.ToLower(strings.TrimSpace(provider))
+	if m.antigravitySelectionRequiresVerifiedInference() && (canonicalSchedulingProvider(providerKey) == "antigravity" || (providerKey == "mixed" && hasAntigravityProvider(providers))) {
+		return nil, false, nil
+	}
 	var selected *Auth
 	var errPick error
 	beforeVer := m.syncedVersion.Load()
@@ -2176,7 +2226,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		}
 		return *retryAfter, true
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
 		if pinnedAuthID != "" && pinnedAuthID != committedID {
@@ -2728,7 +2778,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
 
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
 	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
@@ -2766,6 +2816,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		affinityCandidates = make([]*Auth, 0, len(m.auths))
 	}
 	skippedImageGenDisabled := false
+	skippedUnverifiedAntigravity := false
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) || canonicalSchedulingProvider(executorKeyFromAuth(candidate)) != targetKey {
 			continue
@@ -2776,6 +2827,13 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if !eligibility.allows(candidate, model) {
 			if eligibility.disallowsForImageGeneration(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
 				skippedImageGenDisabled = true
+			}
+			if eligibility.requiresInferenceVerification(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
+				withoutVerification := eligibility
+				withoutVerification.requireAntigravityInferenceVerification = false
+				if withoutVerification.allows(candidate, model) {
+					skippedUnverifiedAntigravity = true
+				}
 			}
 			continue
 		}
@@ -2802,6 +2860,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
+		if skippedUnverifiedAntigravity {
+			return nil, nil, antigravityInferenceVerificationRequiredError()
+		}
 		return nil, nil, eligibility.noCandidateError(tried, skippedImageGenDisabled)
 	}
 	now := time.Now()
@@ -3153,8 +3214,11 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	targetKey := canonicalSchedulingProvider(provider)
+	if eligibility.requireAntigravityInferenceVerification && targetKey == "antigravity" {
+		return m.pickNextLegacy(ctx, provider, model, opts, tried)
+	}
 	if strings.TrimSpace(model) != "" || targetKey == "codex" {
 		m.mu.RLock()
 		for _, candidate := range m.auths {
@@ -3228,7 +3292,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	if len(providerSet) == 0 {
 		return false
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	modelKey := canonicalModelKey(model)
 	registryRef := registry.GetGlobalRegistry()
 
@@ -3283,7 +3347,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
@@ -3575,6 +3639,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
+	if m.antigravitySelectionRequiresVerifiedInference() && hasAntigravityProvider(providers) {
+		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
+	}
 
 	eligibleProviders := make([]string, 0, len(providers))
 	seenProviders := make(map[string]struct{}, len(providers))
@@ -3595,7 +3662,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	if len(eligibleProviders) == 0 {
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	providerSet := make(map[string]struct{}, len(eligibleProviders))
 	for _, providerKey := range eligibleProviders {
 		providerSet[providerKey] = struct{}{}
@@ -3754,7 +3821,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	pinnedAuthID := ""
 	if !ignorePinned {
 		pinnedAuthID = pinnedAuthIDFromMetadata(opts.Metadata)
@@ -3996,7 +4063,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 	now := time.Now()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, p := range providers {

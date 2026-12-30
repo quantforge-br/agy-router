@@ -603,6 +603,10 @@ func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
 		return
 	}
+	if cfg.Antigravity.RequireInferenceVerification == nil {
+		enabled := true
+		cfg.Antigravity.RequireInferenceVerification = &enabled
+	}
 	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
 	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
