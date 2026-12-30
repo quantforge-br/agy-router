@@ -18,6 +18,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -436,6 +437,9 @@ func configureAntigravityHTTP11Transport(transport *http.Transport) *http.Transp
 	}
 	// Official agy offers ALPN http/1.1 on Cloud Code/AICode/OAuth hosts.
 	transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	// OAuth refreshes and probes use the same ordered uTLS ClientHello and
+	// trailing Accept-Encoding as the inference data plane.
+	antigravitytls.InstallOrderedTLS(transport)
 	return transport
 }
 

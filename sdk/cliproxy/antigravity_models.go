@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -2146,6 +2147,7 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
 	transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	antigravitytls.InstallOrderedTLS(transport)
 	client.Transport = transport
 	return client, transport.CloseIdleConnections, nil
 }

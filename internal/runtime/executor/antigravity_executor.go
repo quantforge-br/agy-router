@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,10 +23,10 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	utls "github.com/refraction-networking/utls"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
@@ -337,84 +336,11 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	return clone
 }
 
-// installAntigravityOrderedTLS wraps the TLS connection so outbound HTTP/1.1
-// requests put Accept-Encoding last, matching the native agy wire order.
-// The standard net/http transport only appends Accept-Encoding after regular
-// headers when it adds the header itself; Antigravity sets it explicitly to
-// keep raw response compression available to the ingress caller, so the
-// connection rewriter restores the native ordering. Transports with a custom
-// TLS dialer (for example HTTP/HTTPS proxies or embedder-provided mTLS
-// transports) cannot be wrapped losslessly and are rejected fail-closed by
-// newAntigravityHTTPClient; this helper leaves them untouched for inspection.
+// installAntigravityOrderedTLS delegates to the shared ordered uTLS installer
+// used by inference, OAuth refresh, probes and login so every Antigravity
+// transport presents the same native ClientHello and header framing.
 func installAntigravityOrderedTLS(clone *http.Transport) {
-	if clone == nil || clone.DialTLSContext != nil || clone.DialTLS != nil {
-		return
-	}
-	dialContext := clone.DialContext
-	if dialContext == nil {
-		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-		dialContext = dialer.DialContext
-	}
-	handshakeTimeout := clone.TLSHandshakeTimeout
-	if handshakeTimeout <= 0 {
-		handshakeTimeout = 10 * time.Second
-	}
-	clone.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		rawConn, errDial := dialContext(ctx, network, addr)
-		if errDial != nil {
-			return nil, errDial
-		}
-		host, _, errSplit := net.SplitHostPort(addr)
-		if errSplit != nil {
-			_ = rawConn.Close()
-			return nil, errSplit
-		}
-		var tlsConfig *tls.Config
-		if clone.TLSClientConfig != nil {
-			tlsConfig = clone.TLSClientConfig.Clone()
-		} else {
-			tlsConfig = &tls.Config{}
-		}
-		if tlsConfig.ServerName == "" {
-			tlsConfig.ServerName = host
-		}
-		handshakeCtx := ctx
-		if handshakeTimeout > 0 {
-			var cancel context.CancelFunc
-			handshakeCtx, cancel = context.WithTimeout(ctx, handshakeTimeout)
-			defer cancel()
-		}
-		var tlsConn net.Conn
-		var tlsState tls.ConnectionState
-		if utlsConfig, ok := antigravityUTLSConfig(tlsConfig); ok {
-			uconn := utls.UClient(rawConn, utlsConfig, utls.HelloCustom)
-			if errPreset := uconn.ApplyPreset(antigravityTLSClientHelloSpec()); errPreset != nil {
-				_ = rawConn.Close()
-				return nil, errPreset
-			}
-			if errHandshake := uconn.HandshakeContext(handshakeCtx); errHandshake != nil {
-				_ = rawConn.Close()
-				return nil, errHandshake
-			}
-			tlsConn = uconn
-			tlsState = antigravityUTLSConnectionState(uconn.ConnectionState())
-		} else {
-			stdTLSConn := tls.Client(rawConn, tlsConfig)
-			if errHandshake := stdTLSConn.HandshakeContext(handshakeCtx); errHandshake != nil {
-				_ = rawConn.Close()
-				return nil, errHandshake
-			}
-			tlsConn = stdTLSConn
-			tlsState = stdTLSConn.ConnectionState()
-		}
-		return &antigravityOrderedTLSConn{
-			Conn:  httpwire.NewTrailingHeaderConn(tlsConn, "Accept-Encoding"),
-			state: tlsState,
-		}, nil
-	}
+	antigravitytls.InstallOrderedTLS(clone)
 }
 
 var antigravityCustomTLSDialerWarningOnce sync.Once
@@ -498,177 +424,10 @@ func (antigravityRejectedTLSDialerTransport) RoundTrip(req *http.Request) (*http
 var errAntigravityProxyTLSParity = errors.New("antigravity proxy transport cannot preserve ordered TLS parity")
 var errAntigravityProxySelectionUnsupported = errors.New("antigravity transport parity unsupported: Proxy selection bypasses native ordered TLS/ClientHello; use a direct connection or a SOCKS5 credential proxy")
 
-// antigravityUTLSConfig converts a caller TLS configuration into the uTLS
-// equivalent. Fields that cannot be represented losslessly in uTLS (client
-// certificate callbacks, session resumption caches, native ECH configuration
-// or custom version/cipher/curve constraints) are reported as unsupported so
-// the caller falls back to the standard crypto/tls path instead of silently
-// dropping security policy or resumption behavior.
+// antigravityUTLSConfig is kept as the executor-local alias for the shared
+// ordered-TLS implementation.
 func antigravityUTLSConfig(cfg *tls.Config) (*utls.Config, bool) {
-	if cfg == nil {
-		cfg = &tls.Config{}
-	}
-	if cfg.GetClientCertificate != nil ||
-		cfg.ClientSessionCache != nil ||
-		len(cfg.EncryptedClientHelloConfigList) > 0 ||
-		cfg.EncryptedClientHelloRejectionVerify != nil ||
-		cfg.MinVersion != 0 ||
-		cfg.MaxVersion != 0 ||
-		len(cfg.CipherSuites) > 0 ||
-		len(cfg.CurvePreferences) > 0 ||
-		len(cfg.NameToCertificate) > 0 ||
-		cfg.GetCertificate != nil ||
-		cfg.GetConfigForClient != nil ||
-		cfg.GetEncryptedClientHelloKeys != nil {
-		return nil, false
-	}
-	out := &utls.Config{
-		Rand:                   cfg.Rand,
-		Time:                   cfg.Time,
-		Certificates:           antigravityUTLSCertificates(cfg.Certificates),
-		VerifyPeerCertificate:  cfg.VerifyPeerCertificate,
-		RootCAs:                cfg.RootCAs,
-		ServerName:             cfg.ServerName,
-		InsecureSkipVerify:     cfg.InsecureSkipVerify,
-		SessionTicketsDisabled: cfg.SessionTicketsDisabled,
-		Renegotiation:          utls.RenegotiationSupport(cfg.Renegotiation),
-		KeyLogWriter:           cfg.KeyLogWriter,
-		MinVersion:             utls.VersionTLS12,
-		MaxVersion:             utls.VersionTLS13,
-	}
-	if cfg.VerifyConnection != nil {
-		verifyConnection := cfg.VerifyConnection
-		out.VerifyConnection = func(state utls.ConnectionState) error {
-			return verifyConnection(antigravityUTLSConnectionState(state))
-		}
-	}
-	return out, true
-}
-
-func antigravityUTLSCertificates(certs []tls.Certificate) []utls.Certificate {
-	if len(certs) == 0 {
-		return nil
-	}
-	out := make([]utls.Certificate, len(certs))
-	for index, cert := range certs {
-		var schemes []utls.SignatureScheme
-		if len(cert.SupportedSignatureAlgorithms) > 0 {
-			schemes = make([]utls.SignatureScheme, len(cert.SupportedSignatureAlgorithms))
-			for schemeIndex, scheme := range cert.SupportedSignatureAlgorithms {
-				schemes[schemeIndex] = utls.SignatureScheme(scheme)
-			}
-		}
-		out[index] = utls.Certificate{
-			Certificate:                  cert.Certificate,
-			PrivateKey:                   cert.PrivateKey,
-			SupportedSignatureAlgorithms: schemes,
-			OCSPStaple:                   cert.OCSPStaple,
-			SignedCertificateTimestamps:  cert.SignedCertificateTimestamps,
-			Leaf:                         cert.Leaf,
-		}
-	}
-	return out
-}
-
-// antigravityTLSClientHelloSpec matches the official agy 1.6.4-1.6.6 ClientHello
-// wire profile captured from the Go 1.28 internal toolchain: cipher/extension
-// ordering, supported groups, signature-algorithm order, X25519MLKEM768 +
-// P-384 key shares and ECH GREASE extension shape match the native client
-// while retaining standard certificate verification and HTTP/1.1 framing.
-func antigravityTLSClientHelloSpec() *utls.ClientHelloSpec {
-	return &utls.ClientHelloSpec{
-		TLSVersMin:         utls.VersionTLS12,
-		TLSVersMax:         utls.VersionTLS13,
-		CompressionMethods: []uint8{0},
-		CipherSuites: []uint16{
-			utls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			utls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			utls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			utls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-			utls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			utls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
-			utls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-			utls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-			utls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-			utls.TLS_AES_128_GCM_SHA256,
-			utls.TLS_AES_256_GCM_SHA384,
-			utls.TLS_CHACHA20_POLY1305_SHA256,
-		},
-		Extensions: []utls.TLSExtension{
-			&utls.SNIExtension{},
-			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
-			&utls.RenegotiationInfoExtension{Renegotiation: utls.RenegotiateOnceAsClient},
-			&utls.ExtendedMasterSecretExtension{},
-			&utls.SCTExtension{},
-			&utls.GREASEEncryptedClientHelloExtension{
-				CandidateCipherSuites: []utls.HPKESymmetricCipherSuite{{
-					KdfId:  0x0001, // HKDF-SHA256
-					AeadId: 0x0003, // ChaCha20Poly1305
-				}},
-				CandidatePayloadLens: []uint16{256},
-			},
-			&utls.StatusRequestExtension{},
-			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{
-				4588, // X25519MLKEM768
-				4587, // SecP256r1MLKEM768
-				4589, // SecP384r1MLKEM1024
-				24,   // P384
-				25,   // P521
-				29,   // X25519
-				23,   // P256
-			}},
-			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
-				0x0904, // ML-DSA-44
-				0x0905, // ML-DSA-65
-				0x0906, // ML-DSA-87
-				utls.PSSWithSHA256,
-				utls.ECDSAWithP256AndSHA256,
-				utls.Ed25519,
-				utls.PSSWithSHA384,
-				utls.PSSWithSHA512,
-				utls.PKCS1WithSHA256,
-				utls.PKCS1WithSHA384,
-				utls.PKCS1WithSHA512,
-				utls.ECDSAWithP384AndSHA384,
-				utls.ECDSAWithP521AndSHA512,
-			}},
-			&utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
-			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
-			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
-				{Group: utls.X25519MLKEM768},
-				{Group: utls.CurveP384},
-			}},
-		},
-	}
-}
-
-func antigravityUTLSConnectionState(src utls.ConnectionState) tls.ConnectionState {
-	return tls.ConnectionState{
-		Version:                     src.Version,
-		HandshakeComplete:           src.HandshakeComplete,
-		DidResume:                   src.DidResume,
-		CipherSuite:                 src.CipherSuite,
-		NegotiatedProtocol:          src.NegotiatedProtocol,
-		NegotiatedProtocolIsMutual:  src.NegotiatedProtocolIsMutual,
-		ServerName:                  src.ServerName,
-		PeerCertificates:            src.PeerCertificates,
-		VerifiedChains:              src.VerifiedChains,
-		SignedCertificateTimestamps: src.SignedCertificateTimestamps,
-		OCSPResponse:                src.OCSPResponse,
-		TLSUnique:                   src.TLSUnique,
-	}
-}
-
-// antigravityOrderedTLSConn exposes the completed TLS state to net/http while
-// applying the ordered HTTP/1.1 header writer on the application data stream.
-type antigravityOrderedTLSConn struct {
-	net.Conn
-	state tls.ConnectionState
-}
-
-func (c *antigravityOrderedTLSConn) ConnectionState() tls.ConnectionState {
-	return c.state
+	return antigravitytls.UTLSConfig(cfg)
 }
 
 // applyAntigravityPoolLimits configures connection pool parameters for Antigravity.
