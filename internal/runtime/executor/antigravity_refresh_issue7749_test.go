@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -532,11 +533,22 @@ func TestIssue7749EnsureAccessTokenPreservesContextValuesAndExcludesRequestProxy
 			http.Error(w, "request proxy should not be used for OAuth refresh", http.StatusBadGateway)
 		}))
 		defer requestProxy.Close()
-		authProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			authProxyHits.Add(1)
-			http.Error(w, "auth proxy reached", http.StatusBadGateway)
-		}))
-		defer authProxy.Close()
+		authProxyListener, errListen := net.Listen("tcp", "127.0.0.1:0")
+		if errListen != nil {
+			t.Fatalf("listen auth proxy: %v", errListen)
+		}
+		t.Cleanup(func() { _ = authProxyListener.Close() })
+		go func() {
+			for {
+				conn, errAccept := authProxyListener.Accept()
+				if errAccept != nil {
+					return
+				}
+				authProxyHits.Add(1)
+				_ = conn.Close()
+			}
+		}()
+		authProxyURL := "socks5://" + authProxyListener.Addr().String()
 		globalProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			globalProxyHits.Add(1)
 			http.Error(w, "global proxy should not override auth proxy", http.StatusBadGateway)
@@ -550,7 +562,7 @@ func TestIssue7749EnsureAccessTokenPreservesContextValuesAndExcludesRequestProxy
 		auth := &cliproxyauth.Auth{
 			ID:       "ag-proxy-iso-7749-" + uuid.NewString(),
 			Provider: "antigravity",
-			ProxyURL: authProxy.URL,
+			ProxyURL: authProxyURL,
 			Metadata: map[string]any{
 				"project_id":    "proj-proxy-iso-7749",
 				"access_token":  "expiring",
@@ -1686,11 +1698,22 @@ func TestIssue7749PrepareRequestAuthProjectDiscoveryExcludesRequestProxy(t *test
 		}))
 		defer requestProxy.Close()
 
-		authProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			authProxyHits.Add(1)
-			http.Error(w, "auth proxy reached", http.StatusBadGateway)
-		}))
-		defer authProxy.Close()
+		authProxyListener, errListen := net.Listen("tcp", "127.0.0.1:0")
+		if errListen != nil {
+			t.Fatalf("listen auth proxy: %v", errListen)
+		}
+		t.Cleanup(func() { _ = authProxyListener.Close() })
+		go func() {
+			for {
+				conn, errAccept := authProxyListener.Accept()
+				if errAccept != nil {
+					return
+				}
+				authProxyHits.Add(1)
+				_ = conn.Close()
+			}
+		}()
+		authProxyURL := "socks5://" + authProxyListener.Addr().String()
 
 		globalProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			globalProxyHits.Add(1)
@@ -1705,7 +1728,7 @@ func TestIssue7749PrepareRequestAuthProjectDiscoveryExcludesRequestProxy(t *test
 		auth := &cliproxyauth.Auth{
 			ID:       authID,
 			Provider: "antigravity",
-			ProxyURL: authProxy.URL,
+			ProxyURL: authProxyURL,
 			Metadata: map[string]any{
 				"access_token": "valid-proj-proxy-access",
 				"expired":      time.Now().UTC().Add(time.Hour).Format(time.RFC3339),

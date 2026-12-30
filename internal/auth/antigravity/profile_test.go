@@ -140,6 +140,21 @@ func TestClientProfilePlatformDiversityTuples(t *testing.T) {
 	}
 }
 
+func TestNewClientProfileForPlatformZeroTimeKeepsTimestampsConsistent(t *testing.T) {
+	profile, errProfile := NewClientProfileForPlatform(
+		"auth-zero-time", "zero@example.com", true,
+		ApprovedCLIDarwinARM64Version, "darwin", "arm64", time.Time{})
+	if errProfile != nil {
+		t.Fatalf("NewClientProfileForPlatform: %v", errProfile)
+	}
+	if profile.GeneratedAt == "" || profile.GeneratedAt != profile.UpdatedAt {
+		t.Fatalf("timestamps generated_at=%q updated_at=%q, want equal non-zero values", profile.GeneratedAt, profile.UpdatedAt)
+	}
+	if strings.HasPrefix(profile.UpdatedAt, "0001-01-01") {
+		t.Fatalf("updated_at kept a zero timestamp: %q", profile.UpdatedAt)
+	}
+}
+
 func TestPlanClientProfileDistributionDeterministicAndApproved(t *testing.T) {
 	ids := make([]string, 0, 200)
 	for i := 0; i < 200; i++ {

@@ -25,24 +25,27 @@ stored as `internal/api/testdata/antigravity_stream_generate_fixture.json`.
 ## Custom TLS dialer boundary
 
 `cloneTransportWithHTTP11` installs the native ordered TLS/uTLS path through
-`installAntigravityOrderedTLS`, which supports the default transport, SOCKS5
-and HTTP proxies, and custom `DialContext` dialers. A transport that supplies
-its own `DialTLS`/`DialTLSContext` performs its own TLS handshake and cannot be
+`installAntigravityOrderedTLS`, which supports the default transport, SOCKS5 /
+SOCKS5H proxies, and custom `DialContext` dialers. Two boundaries cannot be
 wrapped losslessly with the native ordered TLS and uTLS ClientHello, so
-`newAntigravityHTTPClient` rejects it fail-closed:
+`newAntigravityHTTPClient` (and shared probe clients) reject them fail-closed:
 
-- `https://` Antigravity proxy URLs (the built-in HTTPS proxy path installs
-  `DialTLSContext`), and
-- context-provided `*http.Transport` values with `DialTLS` or `DialTLSContext`
-  (for example embedder mTLS transports).
+- `http://` and `https://` Antigravity proxy URLs: net/http's HTTP proxy tunnel
+  uses standard crypto/tls instead of `DialTLSContext`, and the built-in HTTPS
+  proxy path installs its own `DialTLSContext`; and
+- any transport that supplies `DialTLS` or `DialTLSContext` (context-provided
+  embedder mTLS transports, or a modified `http.DefaultTransport` inherited by
+  a proxy transport builder).
 
 The warning is logged once, and requests fail with
-`antigravity transport parity unsupported: custom TLS dialer bypasses native ordered TLS/ClientHello`.
-Use the default transport or a SOCKS5/HTTP proxy instead. Tests:
+`antigravity transport parity unsupported: custom TLS dialer or HTTP/HTTPS proxy bypasses native ordered TLS/ClientHello`.
+Use the default transport or a SOCKS5/SOCKS5H proxy instead. Production
+credential proxies are SOCKS5. Tests:
 `TestAntigravityClientRejectsCustomTLSDialers`,
-`TestAntigravityClientRejectsHTTPSProxyTLSDialer`,
-`TestAntigravityClientWrapsCompatibleCustomDialContext`, and
-`TestInstallAntigravityOrderedTLSLeavesCustomDialerUntouched`.
+`TestAntigravityClientRejectsHTTPAndHTTPSProxies`,
+`TestAntigravityClientWrapsCompatibleCustomDialContext`,
+`TestInstallAntigravityOrderedTLSLeavesCustomDialerUntouched`, and
+`TestAntigravityRejectedTLSDialerClosesRequestBody`.
 
 ## Gzip threshold mirroring
 

@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -61,24 +62,53 @@ func TestAntigravityClientRejectsCustomTLSDialers(t *testing.T) {
 	}
 }
 
-func TestAntigravityClientRejectsHTTPSProxyTLSDialer(t *testing.T) {
-	client := newAntigravityHTTPClient(context.Background(), &config.Config{},
-		antigravityAuthWithIDAndProxy("https-proxy-parity", "https://127.0.0.1:1"), 0)
-	req, errReq := http.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", strings.NewReader("{}"))
+func TestAntigravityClientRejectsHTTPAndHTTPSProxies(t *testing.T) {
+	for _, proxyURL := range []string{"https://127.0.0.1:1", "http://127.0.0.1:1"} {
+		t.Run(proxyURL[:strings.Index(proxyURL, ":")], func(t *testing.T) {
+			client := newAntigravityHTTPClient(context.Background(), &config.Config{},
+				antigravityAuthWithIDAndProxy("proxy-parity-"+proxyURL[:5], proxyURL), 0)
+			req, errReq := http.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", strings.NewReader("{}"))
+			if errReq != nil {
+				t.Fatal(errReq)
+			}
+			start := time.Now()
+			resp, errDo := client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+				t.Fatal("unsupported proxy unexpectedly returned a response")
+			}
+			if errDo == nil || !strings.Contains(errDo.Error(), "antigravity transport parity unsupported") {
+				t.Fatalf("proxy error = %v, want fail-closed parity rejection", errDo)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("proxy rejection attempted network dialing (took %s)", elapsed)
+			}
+		})
+	}
+}
+
+type trackingRequestBody struct {
+	closed bool
+}
+
+func (b *trackingRequestBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (b *trackingRequestBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestAntigravityRejectedTLSDialerClosesRequestBody(t *testing.T) {
+	body := &trackingRequestBody{}
+	req, errReq := http.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", body)
 	if errReq != nil {
 		t.Fatal(errReq)
 	}
-	start := time.Now()
-	resp, errDo := client.Do(req)
-	if resp != nil {
-		_ = resp.Body.Close()
-		t.Fatal("HTTPS proxy custom TLS dialer unexpectedly returned a response")
+	resp, errDo := (antigravityRejectedTLSDialerTransport{}).RoundTrip(req)
+	if resp != nil || errDo == nil {
+		t.Fatalf("RoundTrip() = (%v, %v), want error without response", resp, errDo)
 	}
-	if errDo == nil || !strings.Contains(errDo.Error(), "antigravity transport parity unsupported") {
-		t.Fatalf("HTTPS proxy error = %v, want fail-closed parity rejection", errDo)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("HTTPS proxy rejection attempted network dialing (took %s)", elapsed)
+	if !body.closed {
+		t.Fatal("rejected transport did not close the request body")
 	}
 }
 

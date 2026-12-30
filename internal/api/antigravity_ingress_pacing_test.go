@@ -206,6 +206,35 @@ func TestNativeIngressAccountLimiterCapacityEvictionPreservesSpacedBucket(t *tes
 	}
 }
 
+func TestNativeIngressAccountLimiterCapacityRejectsWhenNoBucketIsEvictable(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	limiter := &nativeIngressAccountLimiter{now: func() time.Time { return now }}
+	ctx := context.Background()
+	for i := 0; i < nativeIngressAccountMaxEntries; i++ {
+		id := fmt.Sprintf("spaced-%04d", i)
+		release, _, errAcquire := limiter.acquire(ctx, id, 1, time.Hour, 0)
+		if errAcquire != nil {
+			t.Fatalf("acquire %s: %v", id, errAcquire)
+		}
+		release()
+	}
+	if _, _, errPaced := limiter.acquire(ctx, "spaced-new", 1, time.Hour, 0); !errors.Is(errPaced, errNativeIngressAccountPaced) {
+		t.Fatalf("acquire over capacity error = %v, want pacing error", errPaced)
+	}
+	limiter.mu.Lock()
+	entryCount := len(limiter.entries)
+	limiter.mu.Unlock()
+	if entryCount != nativeIngressAccountMaxEntries {
+		t.Fatalf("limiter entries = %d, want cap %d", entryCount, nativeIngressAccountMaxEntries)
+	}
+	now = now.Add(time.Hour)
+	release, _, errAcquire := limiter.acquire(ctx, "spaced-new", 1, time.Hour, 0)
+	if errAcquire != nil {
+		t.Fatalf("acquire after spacing windows expired: %v", errAcquire)
+	}
+	release()
+}
+
 func TestNativeIngressAccountLimiterFIFOAndIdempotentRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var limiter nativeIngressAccountLimiter
@@ -687,5 +716,154 @@ func TestNativeIngressTelemetrySharesPerAccountBucketWithGeneration(t *testing.T
 	close(release)
 	if status := <-firstDone; status != http.StatusOK {
 		t.Fatalf("generation status=%d, want 200", status)
+	}
+}
+
+func TestNativeIngressPacingSharedWaitBudgetAcrossAccounts(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		started <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	cfg.Ingress.MaxConcurrent = 4
+	cfg.Ingress.MaxConcurrentAccount = 1
+	cfg.Ingress.MinInterval = "0"
+	cfg.Ingress.QueueWaitSeconds = 1
+	manager := newIngressTestManager(t, cfg,
+		ingressTestAuth(t, "budget-a", "token-budget-a", antigravity.OAuthClientUnified),
+		ingressTestAuth(t, "budget-b", "token-budget-b", antigravity.OAuthClientUnified),
+	)
+	router := newIngressTestServer(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	held := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{
+				"X-Agy-Ingress-Key": "ingress-secret",
+				"Content-Type":      "application/json",
+			})
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			held <- resp.StatusCode
+		}()
+		<-started
+	}
+
+	start := time.Now()
+	resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{
+		"X-Agy-Ingress-Key": "ingress-secret",
+		"Content-Type":      "application/json",
+	})
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("paced request status=%d, want 429 after shared budget exhaustion", resp.StatusCode)
+	}
+	if elapsed > 1600*time.Millisecond {
+		t.Fatalf("paced request took %s, want <= one shared queue-wait budget (1s)", elapsed)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("upstream hits=%d, want 2 while both accounts are saturated", hits.Load())
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		if status := <-held; status != http.StatusOK {
+			t.Fatalf("held request status=%d, want 200", status)
+		}
+	}
+}
+
+func TestNativeIngressPacingClaimHolderKeepsGlobalGate(t *testing.T) {
+	startedRecord := make(chan struct{})
+	releaseRecord := make(chan struct{})
+	var recordHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":recordTelemetry") {
+			if recordHits.Add(1) == 1 {
+				close(startedRecord)
+				<-releaseRecord
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	cfg := ingressConfig(upstream.URL)
+	cfg.Ingress.MaxConcurrent = 1
+	cfg.Ingress.MaxConcurrentAccount = 1
+	cfg.Ingress.MinInterval = "0"
+	cfg.Ingress.QueueWaitSeconds = 2
+	manager := newIngressTestManager(t, cfg, ingressTestAuth(t, "auth-claim", "token-claim", antigravity.OAuthClientUnified))
+	router, server := newIngressTestServerWithState(t, cfg, manager, upstream.URL, nil)
+	defer router.Close()
+
+	recordDone := make(chan int, 1)
+	go func() {
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:recordTelemetry", []byte(`{}`), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"Content-Type":      "application/json",
+		})
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		recordDone <- resp.StatusCode
+	}()
+	<-startedRecord
+
+	const body = `{"model":"gemini-helium-high","request":{"labels":{"trajectory_id":"claim-gate-traj","cascade_id":"claim-gate-cascade"}}}`
+	firstDone := make(chan int, 1)
+	go func() {
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(body), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"Content-Type":      "application/json",
+		})
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		firstDone <- resp.StatusCode
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		server.nativeIngressAccountLimiter.mu.Lock()
+		bucket := server.nativeIngressAccountLimiter.entries["auth-claim"]
+		waiting := bucket != nil && len(bucket.waiters) > 0
+		server.nativeIngressAccountLimiter.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("claim holder never entered pacing wait")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	secondDone := make(chan int, 1)
+	go func() {
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(body), map[string]string{
+			"X-Agy-Ingress-Key": "ingress-secret",
+			"Content-Type":      "application/json",
+		})
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		secondDone <- resp.StatusCode
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(releaseRecord)
+
+	if status := <-recordDone; status != http.StatusOK {
+		t.Fatalf("telemetry record status=%d, want 200", status)
+	}
+	if status := <-firstDone; status != http.StatusOK {
+		t.Fatalf("first trajectory request status=%d, want 200 without gate/claim deadlock", status)
+	}
+	if status := <-secondDone; status != http.StatusOK {
+		t.Fatalf("second trajectory request status=%d, want 200", status)
 	}
 }

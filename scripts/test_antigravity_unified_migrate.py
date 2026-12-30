@@ -65,6 +65,14 @@ class VerifyMigratedTest(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn(f"client_profile.{field_name}", err)
 
+    def test_populated_field_replaces_empty_one_fails(self):
+        target = make_credential()
+        current = make_credential()
+        target["client_profile"]["machine_id"] = ""
+        ok, _, err = self.run_verify(target, current)
+        self.assertFalse(ok)
+        self.assertIn("client_profile.machine_id", err)
+
     def test_changed_profile_id_or_missing_profile_fails(self):
         target = make_credential()
         current = make_credential()

@@ -375,6 +375,9 @@ func NewClientProfile(authID, email string, unified bool, now time.Time) (Client
 // an approved release/platform tuple while keeping the standard device-identity
 // generation rules.
 func NewClientProfileForPlatform(authID, email string, unified bool, version, osType, arch string, now time.Time) (ClientProfile, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	profile, errProfile := NewClientProfile(authID, email, unified, now)
 	if errProfile != nil {
 		return ClientProfile{}, errProfile

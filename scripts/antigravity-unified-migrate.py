@@ -320,7 +320,7 @@ def verify_migrated(
         for field_name in ("installation_id", "installation_uuid", "machine_id", "generated_at"):
             expected_value = _credential_profile_field(target, field_name)
             actual_value = _credential_profile_field(current, field_name)
-            if expected_value and actual_value != expected_value:
+            if target_profile_id and actual_value != expected_value:
                 print(
                     f"WARNING: {target_name!r} changed client_profile.{field_name} "
                     f"from {expected_value!r} to {actual_value!r}; installation identity "

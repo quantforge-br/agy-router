@@ -63,11 +63,11 @@ func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
 		auth *cliproxyauth.Auth
 	}{
 		{"direct", poolCfg(), antigravityAuthWithProxy("")},
-		{"auth http proxy", poolCfg(), antigravityAuthWithProxy("http://127.0.0.1:18080")},
+		{"auth socks5 proxy 18080", poolCfg(), antigravityAuthWithProxy("socks5://127.0.0.1:18080")},
 		{"auth socks5 proxy", poolCfg(), antigravityAuthWithProxy("socks5://127.0.0.1:18081")},
 		{
 			"config proxy",
-			poolCfg(config.SDKConfig{ProxyURL: "http://127.0.0.1:18082"}),
+			poolCfg(config.SDKConfig{ProxyURL: "socks5://127.0.0.1:18082"}),
 			antigravityAuthWithProxy(""),
 		},
 	}
@@ -363,8 +363,8 @@ func TestAntigravityConcurrentRequestsDefaultPoolLimitsToTwo(t *testing.T) {
 
 func TestNewAntigravityHTTPClientDistinctProxiesUseDistinctPools(t *testing.T) {
 	cfg := &config.Config{}
-	a := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithProxy("http://127.0.0.1:18090"), 0)
-	b := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithProxy("http://127.0.0.1:18091"), 0)
+	a := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithProxy("socks5://127.0.0.1:18090"), 0)
+	b := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithProxy("socks5://127.0.0.1:18091"), 0)
 	if a.Transport == b.Transport {
 		t.Fatal("expected distinct proxies to use distinct connection pools")
 	}
@@ -430,7 +430,7 @@ func TestNewAntigravityHTTPClientIsolatesReplacedCredentialPool(t *testing.T) {
 
 func TestNewAntigravityHTTPClientScopesPoolsByAuthIdentity(t *testing.T) {
 	cfg := &config.Config{}
-	const proxyURL = "http://127.0.0.1:18092"
+	const proxyURL = "socks5://127.0.0.1:18092"
 
 	a1 := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithIDAndProxy("auth-a", proxyURL), 0)
 	a2 := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithIDAndProxy("auth-a", proxyURL), 0)
@@ -619,7 +619,7 @@ func TestAntigravityTransportCacheEvictsStalePools(t *testing.T) {
 
 	cfg := &config.Config{}
 	for i := 0; i < 40; i++ {
-		auth := antigravityAuthWithIDAndProxy("rotating-auth", fmt.Sprintf("http://127.0.0.1:%d", 19000+i))
+		auth := antigravityAuthWithIDAndProxy("rotating-auth", fmt.Sprintf("socks5://127.0.0.1:%d", 19000+i))
 		if client := newAntigravityHTTPClient(context.Background(), cfg, auth, 0); client.Transport == nil {
 			t.Fatalf("request %d: expected a transport", i)
 		}
@@ -654,7 +654,10 @@ func TestAntigravityProxiedHTTP11TransportRejectsInvalidProxy(t *testing.T) {
 		t.Fatal("a blank proxy must not produce a transport")
 	}
 	// A failed build must not occupy a cache slot, so a later valid setting still works.
-	if transport := antigravityProxiedHTTP11Transport(auth, "http://127.0.0.1:18099"); transport == nil {
+	if transport := antigravityProxiedHTTP11Transport(auth, "http://127.0.0.1:18099"); transport != nil {
+		t.Fatal("an HTTP proxy must not produce a parity-preserving transport")
+	}
+	if transport := antigravityProxiedHTTP11Transport(auth, "socks5://127.0.0.1:18099"); transport == nil {
 		t.Fatal("a valid proxy must produce a transport")
 	}
 }
@@ -709,10 +712,10 @@ func TestAntigravityTransportMatchesNativeTLSProfile(t *testing.T) {
 	}
 }
 
-// TestAntigravityProxiedRequestsReuseOneConnection proves the end-to-end effect:
+// TestAntigravityRequestsReuseOneConnection proves the end-to-end effect:
 // repeated Antigravity clients built for the same auth send every request over a
 // single pooled connection.
-func TestAntigravityProxiedRequestsReuseOneConnection(t *testing.T) {
+func TestAntigravityRequestsReuseOneConnection(t *testing.T) {
 	var mu sync.Mutex
 	remotes := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -731,11 +734,11 @@ func TestAntigravityProxiedRequestsReuseOneConnection(t *testing.T) {
 			},
 		},
 	}
-	auth := antigravityAuthWithProxy(srv.URL)
+	auth := antigravityAuthWithIDAndProxy("pool-reuse-auth", "")
 	const requests = 8
 	for i := 0; i < requests; i++ {
 		client := newAntigravityHTTPClient(context.Background(), cfg, auth, 0)
-		req, errReq := http.NewRequest(http.MethodGet, "http://antigravity.invalid/v1internal:streamGenerateContent", nil)
+		req, errReq := http.NewRequest(http.MethodGet, srv.URL+"/v1internal:streamGenerateContent", nil)
 		if errReq != nil {
 			t.Fatalf("NewRequest() error = %v", errReq)
 		}
@@ -941,12 +944,12 @@ func TestAntigravityShortModeNeverAdvertisesConnectionCloseAndDisconnects(t *tes
 	defer srv.Close()
 
 	cfg := &config.Config{}
-	auth := antigravityAuthWithProxy(srv.URL)
+	auth := antigravityAuthWithIDAndProxy("short-mode-auth", "")
 
 	const requests = 4
 	for i := 0; i < requests; i++ {
 		client := newAntigravityHTTPClient(context.Background(), cfg, auth, 0)
-		req, errReq := http.NewRequest(http.MethodGet, "http://antigravity.invalid/v1internal:streamGenerateContent", nil)
+		req, errReq := http.NewRequest(http.MethodGet, srv.URL+"/v1internal:streamGenerateContent", nil)
 		if errReq != nil {
 			t.Fatalf("NewRequest() error = %v", errReq)
 		}
@@ -1243,15 +1246,15 @@ func TestAntigravityTransportScopeRecognizesCredentialAliases(t *testing.T) {
 func TestNewAntigravityHTTPClient_IsolatesNestedTokenCredentials(t *testing.T) {
 	cfg := &config.Config{}
 	authA := &cliproxyauth.Auth{
-		ProxyURL: "http://127.0.0.1:8080",
+		ProxyURL: "socks5://127.0.0.1:8080",
 		Metadata: map[string]any{"token": map[string]any{"refreshToken": "nested-refresh-a"}},
 	}
 	authB := &cliproxyauth.Auth{
-		ProxyURL: "http://127.0.0.1:8080",
+		ProxyURL: "socks5://127.0.0.1:8080",
 		Metadata: map[string]any{"token": map[string]any{"refreshToken": "nested-refresh-b"}},
 	}
 	anon := &cliproxyauth.Auth{
-		ProxyURL: "http://127.0.0.1:8080",
+		ProxyURL: "socks5://127.0.0.1:8080",
 	}
 	t.Cleanup(func() {
 		closeAntigravityAuthIdleTransports(authA)

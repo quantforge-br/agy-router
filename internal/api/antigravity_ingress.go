@@ -197,7 +197,22 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	if isNativeTelemetryPath(path) {
 		gate, limit = &s.nativeIngressTelemetryGate, config.IngressTelemetryMaxConcurrent
 	}
-	if !gate.acquire(c.Request.Context(), limit, cfg.EffectiveIngressQueueWait()) {
+	queueWait := cfg.EffectiveIngressQueueWait()
+	var admissionDeadline time.Time
+	if queueWait > 0 {
+		admissionDeadline = time.Now().Add(queueWait)
+	}
+	remainingWait := func() time.Duration {
+		if queueWait <= 0 {
+			return 0
+		}
+		remaining := time.Until(admissionDeadline)
+		if remaining < 0 {
+			return 0
+		}
+		return remaining
+	}
+	if !gate.acquire(c.Request.Context(), limit, remainingWait()) {
 		if c.Request.Context().Err() != nil {
 			return
 		}
@@ -213,11 +228,11 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 			gateHeld = false
 		}
 	}
-	acquireGate := func() bool {
+	acquireGate := func(wait time.Duration) bool {
 		if gateHeld {
 			return true
 		}
-		if !gate.acquire(c.Request.Context(), limit, cfg.EffectiveIngressQueueWait()) {
+		if !gate.acquire(c.Request.Context(), limit, wait) {
 			return false
 		}
 		gateHeld = true
@@ -231,13 +246,24 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 			releaseAccountSlot = nil
 		}
 	}()
-	acquireAccountSlot := func(accountID string) (func(), time.Duration, error, func()) {
+	acquireAccountSlot := func(accountID string, allowGateRelease bool) (func(), time.Duration, error, func()) {
 		maxConcurrentAccount := cfg.EffectiveIngressMaxConcurrentAccount()
 		minInterval := cfg.EffectiveIngressMinInterval()
-		wait := cfg.EffectiveIngressQueueWait()
 		release, retryAfter, errPace := s.nativeIngressAccountLimiter.acquire(
 			c.Request.Context(), accountID, maxConcurrentAccount, minInterval, 0)
-		if !errors.Is(errPace, errNativeIngressAccountPaced) || wait <= 0 {
+		if !errors.Is(errPace, errNativeIngressAccountPaced) {
+			return release, retryAfter, errPace, nil
+		}
+		wait := remainingWait()
+		if wait <= 0 {
+			return release, retryAfter, errPace, nil
+		}
+		if !allowGateRelease {
+			// A held first-owner claim must not drop the global gate: a sibling
+			// request could otherwise take the gate and block on that claim,
+			// preventing this request from reacquiring the gate to complete.
+			release, retryAfter, errPace = s.nativeIngressAccountLimiter.acquire(
+				c.Request.Context(), accountID, maxConcurrentAccount, minInterval, wait)
 			return release, retryAfter, errPace, nil
 		}
 		if !s.nativeIngressPacingWaitGate.acquire(c.Request.Context(), nativeIngressPacingWaitLimit, 0) {
@@ -245,11 +271,11 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		}
 		releaseGate()
 		release, retryAfter, errPace = s.nativeIngressAccountLimiter.acquire(
-			c.Request.Context(), accountID, maxConcurrentAccount, minInterval, wait)
+			c.Request.Context(), accountID, maxConcurrentAccount, minInterval, remainingWait())
 		if errPace != nil {
 			return nil, retryAfter, errPace, s.nativeIngressPacingWaitGate.release
 		}
-		if !acquireGate() {
+		if !acquireGate(remainingWait()) {
 			if release != nil {
 				release()
 			}
@@ -346,15 +372,19 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		encoded  []byte
 		encoding string
 	}
-	encodedBodies := make(map[string]encodedNativeIngressBody)
+	var cachedProject string
+	var cachedBody encodedNativeIngressBody
+	hasCachedBody := false
 	outboundBodyFor := func(selected *coreauth.Auth) ([]byte, []byte, string) {
 		accountProject := nativeIngressAccountProject(manager, selected)
-		if cached, ok := encodedBodies[accountProject]; ok {
-			return cached.decoded, cached.encoded, cached.encoding
+		if hasCachedBody && cachedProject == accountProject {
+			return cachedBody.decoded, cachedBody.encoded, cachedBody.encoding
 		}
 		decoded := nativeIngressBodyForProject(path, body, accountProject)
 		encoded, encoding := encodeNativeIngressBody(cfg, path, decoded)
-		encodedBodies[accountProject] = encodedNativeIngressBody{decoded: decoded, encoded: encoded, encoding: encoding}
+		cachedProject = accountProject
+		cachedBody = encodedNativeIngressBody{decoded: decoded, encoded: encoded, encoding: encoding}
+		hasCachedBody = true
 		return decoded, encoded, encoding
 	}
 
@@ -472,7 +502,7 @@ selectionLoop:
 			}
 			// Per-account admission pacing runs after selection and preparation
 			// and before reserving a trajectory or contacting upstream.
-			releaseSlot, retryAfter, errPace, releaseWait := acquireAccountSlot(selected.ID)
+			releaseSlot, retryAfter, errPace, releaseWait := acquireAccountSlot(selected.ID, pendingClaimRelease == nil)
 			if errPace != nil {
 				if pendingClaimRelease != nil {
 					pendingClaimRelease()
@@ -505,7 +535,7 @@ selectionLoop:
 				}
 				// Unbound traffic may try another eligible account without
 				// disturbing established conversation/client bindings.
-				if !acquireGate() {
+				if !acquireGate(remainingWait()) {
 					if releaseWait != nil {
 						releaseWait()
 					}
@@ -595,7 +625,7 @@ selectionLoop:
 						releaseAccountSlot()
 						releaseAccountSlot = nil
 					}
-					newRelease, retryAfter, errPace, releaseWait := acquireAccountSlot(retryAuth.ID)
+					newRelease, retryAfter, errPace, releaseWait := acquireAccountSlot(retryAuth.ID, true)
 					if errPace != nil {
 						if releaseWait != nil {
 							releaseWait()

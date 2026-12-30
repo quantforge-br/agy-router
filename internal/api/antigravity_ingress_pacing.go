@@ -39,7 +39,9 @@ type nativeIngressAccountBucket struct {
 	notify      chan struct{}
 }
 
-type nativeIngressAccountWaiter struct{}
+// nativeIngressAccountWaiter must be non-zero-sized so pointer identity is
+// unique; pointers to distinct zero-sized values may compare equal in Go.
+type nativeIngressAccountWaiter struct{ _ byte }
 
 func (l *nativeIngressAccountLimiter) currentTime() time.Time {
 	if l != nil && l.now != nil {
@@ -84,7 +86,10 @@ func (l *nativeIngressAccountLimiter) acquire(ctx context.Context, accountID str
 		l.evictIdleLocked(now)
 		bucket = l.entries[accountID]
 		if bucket == nil {
-			l.evictForCapacityLocked(now)
+			if !l.evictForCapacityLocked(now) {
+				l.mu.Unlock()
+				return nil, time.Second, errNativeIngressAccountPaced
+			}
 			bucket = &nativeIngressAccountBucket{nextAllowed: now, notify: make(chan struct{})}
 			l.entries[accountID] = bucket
 		}
@@ -217,7 +222,7 @@ func (l *nativeIngressAccountLimiter) evictIdleLocked(now time.Time) {
 	}
 }
 
-func (l *nativeIngressAccountLimiter) evictForCapacityLocked(now time.Time) {
+func (l *nativeIngressAccountLimiter) evictForCapacityLocked(now time.Time) bool {
 	for len(l.entries) >= nativeIngressAccountMaxEntries {
 		oldestID := ""
 		var oldest time.Time
@@ -235,8 +240,9 @@ func (l *nativeIngressAccountLimiter) evictForCapacityLocked(now time.Time) {
 			}
 		}
 		if oldestID == "" {
-			return
+			return false
 		}
 		delete(l.entries, oldestID)
 	}
+	return true
 }

@@ -329,8 +329,8 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 // headers when it adds the header itself; Antigravity sets it explicitly to
 // keep raw response compression available to the ingress caller, so the
 // connection rewriter restores the native ordering. Transports with a custom
-// TLS dialer (for example HTTPS proxies or embedder-provided mTLS transports)
-// cannot be wrapped losslessly and are rejected fail-closed by
+// TLS dialer (for example HTTP/HTTPS proxies or embedder-provided mTLS
+// transports) cannot be wrapped losslessly and are rejected fail-closed by
 // newAntigravityHTTPClient; this helper leaves them untouched for inspection.
 func installAntigravityOrderedTLS(clone *http.Transport) {
 	if clone == nil || clone.DialTLSContext != nil || clone.DialTLS != nil {
@@ -411,7 +411,7 @@ func antigravityTransportHasCustomTLSDialer(transport *http.Transport) bool {
 
 func antigravityWarnCustomTLSDialer() {
 	antigravityCustomTLSDialerWarningOnce.Do(func() {
-		log.Warn("antigravity executor: rejecting transport with a custom TLS dialer (HTTPS proxy or embedder DialTLS) because native ordered TLS/ClientHello parity cannot be preserved")
+		log.Warn("antigravity executor: rejecting transport with a custom TLS dialer or HTTP/HTTPS proxy because native ordered TLS/ClientHello parity cannot be preserved")
 	})
 }
 
@@ -422,8 +422,10 @@ func antigravityRejectedTLSParityClient(timeout time.Duration) *http.Client {
 
 // antigravityRejectCustomTLSDialer fails closed when the effective transport
 // bypasses the native ordered TLS/uTLS path through DialTLS/DialTLSContext.
-// Default, SOCKS5, HTTP proxy, and custom DialContext transports are wrapped by
-// installAntigravityOrderedTLS and pass through unchanged.
+// Default, SOCKS5 proxy, and custom DialContext transports are wrapped by
+// installAntigravityOrderedTLS and pass through unchanged; HTTP/HTTPS proxies
+// are rejected separately because net/http does not route their tunnel TLS
+// through DialTLSContext.
 func antigravityRejectCustomTLSDialer(client *http.Client, transport *http.Transport) *http.Client {
 	if client == nil {
 		return nil
@@ -437,16 +439,36 @@ func antigravityRejectCustomTLSDialer(client *http.Client, transport *http.Trans
 	return &rejected
 }
 
-func antigravityProxyUsesCustomTLSDialer(proxyURL string) bool {
-	parsed, errParse := url.Parse(strings.TrimSpace(proxyURL))
-	return errParse == nil && parsed != nil && strings.EqualFold(parsed.Scheme, "https")
+func antigravityProxyTLSParityUnsupported(proxyURL string) bool {
+	setting, errParse := proxyutil.Parse(strings.TrimSpace(proxyURL))
+	if errParse != nil || setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
+		return false
+	}
+	switch strings.ToLower(setting.URL.Scheme) {
+	case "socks5", "socks5h":
+		return false
+	default:
+		// net/http dials HTTP/HTTPS proxy tunnels with standard crypto/tls
+		// instead of DialTLSContext, so ordered TLS/uTLS cannot be preserved.
+		return true
+	}
+}
+
+func antigravityDefaultBaseHasCustomTLSDialer() bool {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	return ok && antigravityTransportHasCustomTLSDialer(base)
 }
 
 type antigravityRejectedTLSDialerTransport struct{}
 
-func (antigravityRejectedTLSDialerTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, fmt.Errorf("antigravity transport parity unsupported: custom TLS dialer bypasses native ordered TLS/ClientHello; use the default transport or a SOCKS5/HTTP proxy")
+func (antigravityRejectedTLSDialerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return nil, fmt.Errorf("antigravity transport parity unsupported: custom TLS dialer or HTTP/HTTPS proxy bypasses native ordered TLS/ClientHello; use the default transport or a SOCKS5 proxy")
 }
+
+var errAntigravityProxyTLSParity = errors.New("antigravity proxy transport cannot preserve ordered TLS parity")
 
 // antigravityUTLSConfig converts a caller TLS configuration into the uTLS
 // equivalent. Fields that cannot be represented losslessly in uTLS (client
@@ -719,9 +741,20 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 // transport. Keying on the normalized proxy string rather than on a prebuilt
 // transport keeps one pool per credential and proxy instead of one per request.
 func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string, cfgs ...*config.Config) *http.Transport {
+	transport, errProxy := antigravityBuildProxiedHTTP11Transport(auth, proxyURL, cfgs...)
+	if errProxy != nil {
+		return nil
+	}
+	return transport
+}
+
+func antigravityBuildProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string, cfgs ...*config.Config) (*http.Transport, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
 	if proxyURL == "" {
-		return nil
+		return nil, nil
+	}
+	if antigravityProxyTLSParityUnsupported(proxyURL) {
+		return nil, errAntigravityProxyTLSParity
 	}
 	var cfg *config.Config
 	if len(cfgs) > 0 {
@@ -744,14 +777,17 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		if base == nil {
 			return nil, fmt.Errorf("antigravity executor: proxy setting produced no transport")
 		}
+		if antigravityTransportHasCustomTLSDialer(base) {
+			return nil, errAntigravityProxyTLSParity
+		}
 		return cloneTransportWithHTTP11(base, cfgs...), nil
 	})
 	if errGet != nil {
 		// The caller falls back to NewProxyAwareHTTPClient, which reports the failure
 		// and applies the context transport fallback.
-		return nil
+		return nil, errGet
 	}
-	return transport
+	return transport, nil
 }
 
 // antigravityTransportScope returns the connection-pool scope for one credential.
@@ -824,8 +860,16 @@ func NewAntigravityProbeClient(ctx context.Context, cfg *config.Config, auth *cl
 	}
 	// Preserve the inference transport provider, but never an execution-scoped proxy override.
 	ctx = cliproxyexecutor.WithoutRequestProxyURL(ctx)
-	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" && antigravityProxiedHTTP11Transport(auth, proxyURL, cfg) == nil {
-		return nil
+	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" {
+		if antigravityProxyTLSParityUnsupported(proxyURL) || antigravityDefaultBaseHasCustomTLSDialer() {
+			return antigravityRejectedTLSParityClient(0)
+		}
+		if _, errProxy := antigravityBuildProxiedHTTP11Transport(auth, proxyURL, cfg); errProxy != nil {
+			if errors.Is(errProxy, errAntigravityProxyTLSParity) {
+				return antigravityRejectedTLSParityClient(0)
+			}
+			return nil
+		}
 	}
 	return newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
 }
@@ -860,10 +904,14 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 	// credential-scoped proxy transport only here so other providers keep their
 	// existing lifecycle and different OAuth identities remain isolated.
 	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" {
-		if antigravityProxyUsesCustomTLSDialer(proxyURL) {
+		if antigravityProxyTLSParityUnsupported(proxyURL) || antigravityDefaultBaseHasCustomTLSDialer() {
 			return antigravityRejectedTLSParityClient(timeout)
 		}
-		if transport := antigravityProxiedHTTP11Transport(auth, proxyURL, cfg); transport != nil {
+		transport, errProxy := antigravityBuildProxiedHTTP11Transport(auth, proxyURL, cfg)
+		if errors.Is(errProxy, errAntigravityProxyTLSParity) {
+			return antigravityRejectedTLSParityClient(timeout)
+		}
+		if errProxy == nil && transport != nil {
 			return &http.Client{Transport: transport, Timeout: timeout}
 		}
 		// Fall through so NewProxyAwareHTTPClient reports the failure and applies the
