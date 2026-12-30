@@ -115,6 +115,34 @@ func TestAntigravitySandboxProfilesExportAndSync(t *testing.T) {
 		t.Fatalf("tokens were not synced: %+v", updated.Metadata)
 	}
 
+	// A delayed older token must never overwrite the newer router token.
+	staleExpiry := time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339Nano)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sandboxes/credentials", strings.NewReader(`{"account_ref":"`+wantRef+`","access_token":"access-stale","expires_at":"`+staleExpiry+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stale sync status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	updated, _ = manager.GetByID("sandbox-a.json")
+	if updated.Metadata["access_token"] != "access-a-new" {
+		t.Fatalf("stale sync replaced newer token: %+v", updated.Metadata)
+	}
+
+	// Syncing an account outside the configured ingress pool is rejected.
+	outRef := antigravity.SandboxAccountRef("sandbox-b.json")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sandboxes/credentials", strings.NewReader(`{"account_ref":"`+outRef+`","access_token":"access-b2","expires_at":"`+newExpiry+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("out-of-pool sync status = %d, want 409", rec.Code)
+	}
+	outUpdated, _ := manager.GetByID("sandbox-b.json")
+	if outUpdated.Metadata["access_token"] != "access-b" {
+		t.Fatalf("out-of-pool account was updated: %+v", outUpdated.Metadata)
+	}
+
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/sandboxes/credentials", strings.NewReader(`{"account_ref":"000000000000","access_token":"x","expires_at":"`+newExpiry+`"}`))
 	req.Header.Set("Content-Type", "application/json")

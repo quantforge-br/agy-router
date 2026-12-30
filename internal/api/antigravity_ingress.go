@@ -365,6 +365,9 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	if statelessControl {
 		selectionMetadata[cliproxyexecutor.AntigravityStatelessControlMetadataKey] = true
 	}
+	if pinnedAuthID != "" {
+		selectionMetadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinnedAuthID
+	}
 	opts := cliproxyexecutor.Options{
 		Stream:          strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent") || c.Request.URL.Query().Get("alt") == "sse",
 		Alt:             c.Request.URL.Query().Get("alt"),
@@ -432,6 +435,12 @@ selectionLoop:
 					return
 				}
 				if owner != "" {
+					if pinnedAuthID != "" && owner != pinnedAuthID {
+						pendingClaimRelease()
+						pendingClaimRelease = nil
+						writeNativeError(c, http.StatusConflict, "trajectory is pinned to a different Antigravity account than the selected sandbox")
+						return
+					}
 					trajectoryOwnerAuthID = owner
 					pendingClaimRelease()
 					pendingClaimRelease = nil
@@ -477,6 +486,14 @@ selectionLoop:
 					pendingClaimRelease = nil
 				}
 				break selectionLoop
+			}
+			if pinnedAuthID != "" && selected.ID != pinnedAuthID {
+				if pendingClaimRelease != nil {
+					pendingClaimRelease()
+					pendingClaimRelease = nil
+				}
+				writeNativeError(c, http.StatusConflict, "sandbox account selection did not match the pinned account")
+				return
 			}
 			// Prepare authentication before reserving a new trajectory so a
 			// pre-upstream preparation failure or cancellation does not pin the

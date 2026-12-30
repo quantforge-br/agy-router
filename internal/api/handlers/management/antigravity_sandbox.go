@@ -1,6 +1,7 @@
 package management
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -27,6 +28,8 @@ type antigravitySandboxProfilesResponse struct {
 	GeneratedAt string                      `json:"generated_at"`
 	Profiles    []antigravitySandboxProfile `json:"profiles"`
 }
+
+var errAntigravitySandboxCredentialIneligible = errors.New("sandbox credential is not eligible")
 
 type antigravitySandboxCredentialSyncRequest struct {
 	AccountRef   string `json:"account_ref"`
@@ -134,10 +137,17 @@ func (h *Handler) SyncAntigravitySandboxCredential(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "sandbox credential is disabled"})
 		return
 	}
+	pool := []string(nil)
+	if h.cfg != nil {
+		pool = h.cfg.IngressPool()
+	}
 	now := time.Now().UTC()
 	updated, committed, errModify := h.authManager.Modify(c.Request.Context(), target.ID, target.RegistrationEpoch, func(current *coreauth.Auth) error {
 		if current == nil {
 			return fmt.Errorf("credential unavailable")
+		}
+		if !antigravitySandboxEligible(current, pool) {
+			return errAntigravitySandboxCredentialIneligible
 		}
 		if current.Metadata == nil {
 			current.Metadata = make(map[string]any)
@@ -145,9 +155,8 @@ func (h *Handler) SyncAntigravitySandboxCredential(c *gin.Context) {
 		if req.RefreshToken != "" {
 			current.Metadata["refresh_token"] = req.RefreshToken
 		}
-		currentAccess := coreauth.AntigravityAccessToken(current)
 		currentExpiry, hasCurrentExpiry := current.AccessTokenExpirationTime()
-		if currentAccess != req.AccessToken || !hasCurrentExpiry || !currentExpiry.After(expiry) {
+		if !hasCurrentExpiry || !currentExpiry.After(expiry) {
 			current.Metadata["access_token"] = req.AccessToken
 			current.Metadata["expired"] = expiry.UTC().Format(time.RFC3339)
 			current.Metadata["timestamp"] = now.UnixMilli()
@@ -162,6 +171,10 @@ func (h *Handler) SyncAntigravitySandboxCredential(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
+		if errors.Is(errModify, errAntigravitySandboxCredentialIneligible) {
+			c.JSON(http.StatusConflict, gin.H{"error": "sandbox credential is not eligible"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update sandbox credential"})
 		return
 	}
