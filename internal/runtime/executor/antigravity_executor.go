@@ -455,16 +455,20 @@ func antigravityRejectCustomTLSDialer(client *http.Client, transport *http.Trans
 
 func antigravityProxyTLSParityUnsupported(proxyURL string) bool {
 	trimmed := strings.TrimSpace(proxyURL)
-	setting, errParse := proxyutil.Parse(trimmed)
-	if errParse != nil || setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
-		fallback, errURL := url.Parse(trimmed)
-		if errURL != nil || fallback == nil {
-			return false
-		}
-		switch strings.ToLower(fallback.Scheme) {
+	if trimmed == "" {
+		return false
+	}
+	if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
+		switch strings.ToLower(trimmed[:colon]) {
 		case "http", "https":
+			// Reject malformed HTTP(S) URLs (for example an invalid port) before
+			// proxyutil.Parse fails; otherwise the caller could fall back to a
+			// direct transport and silently bypass the configured proxy.
 			return true
 		}
+	}
+	setting, errParse := proxyutil.Parse(trimmed)
+	if errParse != nil || setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
 		return false
 	}
 	switch strings.ToLower(setting.URL.Scheme) {

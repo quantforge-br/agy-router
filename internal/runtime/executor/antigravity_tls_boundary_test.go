@@ -70,6 +70,8 @@ func TestAntigravityClientRejectsHTTPAndHTTPSProxies(t *testing.T) {
 		"http://127.0.0.1:1",
 		"https:/127.0.0.1:1",
 		"http:/127.0.0.1:1",
+		"https://proxy.example:bad",
+		"http://proxy.example:bad",
 	} {
 		t.Run(fmt.Sprintf("%s-%d", proxyURL[:strings.Index(proxyURL, ":")], index), func(t *testing.T) {
 			client := newAntigravityHTTPClient(context.Background(), &config.Config{},
