@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -123,4 +124,127 @@ func TestAntigravitySelectionRequiresInferenceVerification(t *testing.T) {
 			t.Fatalf("SelectAuth(unsupported model) error = %v, want non-verification error", errSelect)
 		}
 	})
+}
+
+func TestAntigravityVerificationMetadataSyncRestoreAndReloginReset(t *testing.T) {
+	verifiedAt := time.Date(2026, 12, 30, 1, 2, 3, 456000000, time.UTC)
+	account := &Auth{Provider: "antigravity", Metadata: map[string]any{}}
+	account.InferenceVerified = true
+	account.LastInferenceVerifiedAt = verifiedAt
+	SyncVerificationMetadata(account)
+	if account.Metadata[InferenceVerifiedMetadataKey] != true {
+		t.Fatalf("metadata %s = %#v, want true", InferenceVerifiedMetadataKey, account.Metadata[InferenceVerifiedMetadataKey])
+	}
+	if account.Metadata[LastInferenceVerifiedAtMetadataKey] != verifiedAt.Format(time.RFC3339Nano) {
+		t.Fatalf("metadata %s = %#v, want %q", LastInferenceVerifiedAtMetadataKey, account.Metadata[LastInferenceVerifiedAtMetadataKey], verifiedAt.Format(time.RFC3339Nano))
+	}
+
+	restored := &Auth{Provider: "antigravity", Metadata: map[string]any{
+		InferenceVerifiedMetadataKey:       true,
+		LastInferenceVerifiedAtMetadataKey: verifiedAt.Format(time.RFC3339Nano),
+	}}
+	RestoreVerificationStateFromMetadata(restored)
+	if !restored.InferenceVerified || !restored.LastInferenceVerifiedAt.Equal(verifiedAt) {
+		t.Fatalf("restored verification = (%v, %v), want (true, %v)", restored.InferenceVerified, restored.LastInferenceVerifiedAt, verifiedAt)
+	}
+
+	account.InferenceVerified = false
+	account.LastInferenceVerifiedAt = time.Time{}
+	SyncVerificationMetadata(account)
+	if _, exists := account.Metadata[InferenceVerifiedMetadataKey]; exists {
+		t.Fatalf("sync did not clear %s", InferenceVerifiedMetadataKey)
+	}
+	if _, exists := account.Metadata[LastInferenceVerifiedAtMetadataKey]; exists {
+		t.Fatalf("sync did not clear %s", LastInferenceVerifiedAtMetadataKey)
+	}
+
+	// Re-login must not inherit a previous verification marker.
+	target := &Auth{Provider: "antigravity", Metadata: map[string]any{"email": "demo@example.com"}}
+	existing := map[string]any{
+		"email":                            "demo@example.com",
+		InferenceVerifiedMetadataKey:       true,
+		LastInferenceVerifiedAtMetadataKey: verifiedAt.Format(time.RFC3339Nano),
+	}
+	MergeExistingAuthMetadata(target, existing)
+	if _, exists := target.Metadata[InferenceVerifiedMetadataKey]; exists {
+		t.Fatal("re-login metadata merge copied old inference_verified marker")
+	}
+	if _, exists := target.Metadata[LastInferenceVerifiedAtMetadataKey]; exists {
+		t.Fatal("re-login metadata merge copied old last_inference_verified_at marker")
+	}
+}
+
+type verificationTestStore struct {
+	mu    sync.Mutex
+	items map[string]*Auth
+}
+
+func (s *verificationTestStore) List(context.Context) ([]*Auth, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Auth, 0, len(s.items))
+	for _, auth := range s.items {
+		out = append(out, auth.Clone())
+	}
+	return out, nil
+}
+
+func (s *verificationTestStore) Save(_ context.Context, auth *Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[string]*Auth)
+	}
+	s.items[auth.ID] = auth.Clone()
+	return auth.ID, nil
+}
+
+func (s *verificationTestStore) Delete(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.items, id)
+	return nil
+}
+
+func TestAntigravityVerificationPersistsThroughMarkResultAndLoad(t *testing.T) {
+	store := &verificationTestStore{}
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	account := antigravityVerificationTestAuth("ag-verify-persist", false)
+	if _, errReg := manager.Register(context.Background(), account); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	manager.MarkResult(context.Background(), Result{
+		AuthID:            account.ID,
+		Provider:          "antigravity",
+		Model:             "gemini-verify-persist",
+		Success:           true,
+		CompletedResponse: true,
+	})
+	// Simulate a file store round-trip: runtime-only fields are not serialized,
+	// only the metadata marker survives a process restart.
+	store.mu.Lock()
+	if persisted := store.items[account.ID]; persisted != nil {
+		persisted.InferenceVerified = false
+		persisted.LastInferenceVerifiedAt = time.Time{}
+	}
+	store.mu.Unlock()
+	stored, errList := store.List(context.Background())
+	if errList != nil || len(stored) != 1 {
+		t.Fatalf("store.List() = (%d, %v), want one credential", len(stored), errList)
+	}
+	if stored[0].InferenceVerified {
+		t.Fatal("stored metadata should be restored only by load/register, not set field on store snapshot")
+	}
+	if stored[0].Metadata[InferenceVerifiedMetadataKey] != true {
+		t.Fatalf("stored metadata %s = %#v, want true", InferenceVerifiedMetadataKey, stored[0].Metadata[InferenceVerifiedMetadataKey])
+	}
+
+	reloadedManager := NewManager(store, &RoundRobinSelector{}, nil)
+	if errLoaded := reloadedManager.Load(context.Background()); errLoaded != nil {
+		t.Fatalf("Load() error = %v", errLoaded)
+	}
+	reloaded, okReloaded := reloadedManager.GetByID(account.ID)
+	if !okReloaded || reloaded == nil || !reloaded.InferenceVerified || reloaded.LastInferenceVerifiedAt.IsZero() {
+		t.Fatalf("reloaded auth = %+v, want persisted InferenceVerified=true with timestamp", reloaded)
+	}
 }

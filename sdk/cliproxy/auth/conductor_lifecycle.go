@@ -236,6 +236,7 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 }
 
 func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func()) (*Auth, error) {
+	RestoreVerificationStateFromMetadata(auth)
 	auth.localModelManager = nil
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
@@ -1351,6 +1352,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		NormalizeCredentialMetadata(auth.Metadata)
+		RestoreVerificationStateFromMetadata(auth)
 		if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 			continue
 		}
@@ -1475,6 +1477,7 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 	if auth.Metadata == nil {
 		return nil
 	}
+	SyncVerificationMetadata(auth)
 
 	lockVal, _ := m.persistLocks.LoadOrStore(auth.ID, &authPersistLock{})
 	pLock, _ := lockVal.(*authPersistLock)

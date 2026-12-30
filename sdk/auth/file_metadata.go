@@ -127,6 +127,7 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 		return nil
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
+	coreauth.RestoreVerificationStateFromMetadata(a)
 	if plugin {
 		coreauth.NormalizeCredentialMetadata(a.Metadata)
 	}
