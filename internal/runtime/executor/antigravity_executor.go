@@ -285,7 +285,6 @@ type antigravityTransportKey struct {
 	credential                  string
 	proxy                       string
 	base                        *http.Transport
-	tlsFingerprint              antigravityTLSFingerprint
 	shortMode                   bool
 	idleConnTimeout             time.Duration
 	maxIdleConnsPerHost         int
@@ -299,7 +298,7 @@ func defaultAntigravityBaseTransport() *http.Transport {
 	return &http.Transport{}
 }
 
-func cloneTransportWithHTTP11(base *http.Transport, fingerprint antigravityTLSFingerprint, cfgs ...*config.Config) *http.Transport {
+func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *http.Transport {
 	if base == nil {
 		return nil
 	}
@@ -319,7 +318,7 @@ func cloneTransportWithHTTP11(base *http.Transport, fingerprint antigravityTLSFi
 	// Official agy offers ALPN http/1.1 (never h2) on Cloud Code, AICode and
 	// OAuth hosts.
 	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
-	installAntigravityOrderedTLS(clone, fingerprint)
+	installAntigravityOrderedTLS(clone)
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
 }
@@ -332,7 +331,7 @@ func cloneTransportWithHTTP11(base *http.Transport, fingerprint antigravityTLSFi
 // connection rewriter restores the native ordering. Existing custom TLS
 // dialers (for example HTTPS proxies or embedder-provided mTLS transports) are
 // preserved untouched.
-func installAntigravityOrderedTLS(clone *http.Transport, fingerprint antigravityTLSFingerprint) {
+func installAntigravityOrderedTLS(clone *http.Transport) {
 	if clone == nil || clone.DialTLSContext != nil || clone.DialTLS != nil {
 		return
 	}
@@ -377,7 +376,7 @@ func installAntigravityOrderedTLS(clone *http.Transport, fingerprint antigravity
 		var tlsState tls.ConnectionState
 		if utlsConfig, ok := antigravityUTLSConfig(tlsConfig); ok {
 			uconn := utls.UClient(rawConn, utlsConfig, utls.HelloCustom)
-			if errPreset := uconn.ApplyPreset(antigravityTLSClientHelloSpecForFingerprint(fingerprint)); errPreset != nil {
+			if errPreset := uconn.ApplyPreset(antigravityTLSClientHelloSpec()); errPreset != nil {
 				_ = rawConn.Close()
 				return nil, errPreset
 			}
@@ -477,11 +476,9 @@ func antigravityUTLSCertificates(certs []tls.Certificate) []utls.Certificate {
 
 // antigravityTLSClientHelloSpec matches the official agy 1.6.4/1.6.5 ClientHello
 // wire profile captured from the Go 1.28 internal toolchain: cipher/extension
-// ordering, supported groups, signature-algorithm order and ECH GREASE
-// extension shape match the native client while retaining standard certificate
-// verification and HTTP/1.1 framing. The native client also advertises a P-384
-// key share; uTLS v1.8.2's hybrid key-share path only supports the X25519
-// fallback share alongside X25519MLKEM768.
+// ordering, supported groups, signature-algorithm order, X25519MLKEM768 +
+// P-384 key shares and ECH GREASE extension shape match the native client
+// while retaining standard certificate verification and HTTP/1.1 framing.
 func antigravityTLSClientHelloSpec() *utls.ClientHelloSpec {
 	return &utls.ClientHelloSpec{
 		TLSVersMin:         utls.VersionTLS12,
@@ -544,7 +541,7 @@ func antigravityTLSClientHelloSpec() *utls.ClientHelloSpec {
 			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
 			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
 				{Group: utls.X25519MLKEM768},
-				{Group: utls.X25519},
+				{Group: utls.CurveP384},
 			}},
 		},
 	}
@@ -650,25 +647,23 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
-	fingerprint := antigravityTLSFingerprintForAuth(auth)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		base:                        base,
-		tlsFingerprint:              fingerprint,
 		shortMode:                   settings.shortMode,
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
-		return cloneTransportWithHTTP11(base, fingerprint, cfgs...), nil
+		return cloneTransportWithHTTP11(base, cfgs...), nil
 	})
 	if errGet != nil {
 		// Defensive only: the builder above cannot fail. Never return nil here, because a
 		// nil Transport makes http.Client fall back to http.DefaultTransport, which
 		// advertises h2 over ALPN and would break the Antigravity wire fingerprint.
 		log.Debugf("antigravity executor: cache HTTP/1.1 transport failed: %v", errGet)
-		return cloneTransportWithHTTP11(base, fingerprint, cfgs...)
+		return cloneTransportWithHTTP11(base, cfgs...)
 	}
 	return transport
 }
@@ -687,11 +682,9 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
-	fingerprint := antigravityTLSFingerprintForAuth(auth)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		proxy:                       proxyURL,
-		tlsFingerprint:              fingerprint,
 		shortMode:                   settings.shortMode,
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
@@ -705,7 +698,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		if base == nil {
 			return nil, fmt.Errorf("antigravity executor: proxy setting produced no transport")
 		}
-		return cloneTransportWithHTTP11(base, fingerprint, cfgs...), nil
+		return cloneTransportWithHTTP11(base, cfgs...), nil
 	})
 	if errGet != nil {
 		// The caller falls back to NewProxyAwareHTTPClient, which reports the failure

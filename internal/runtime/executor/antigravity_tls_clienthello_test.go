@@ -1,12 +1,12 @@
 package executor
 
 import (
-	"crypto/sha256"
+	"context"
+	"crypto/tls"
 	"encoding/binary"
-	"encoding/hex"
-	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -75,12 +75,14 @@ func parseAntigravityClientHello(t *testing.T, raw []byte) parsedAntigravityClie
 				continue
 			}
 			alpnLen := int(binary.BigEndian.Uint16(data[:2]))
-			for index, cursor := 2, 2; index < 2+alpnLen && cursor < len(data); {
+			for cursor := 2; cursor < 2+alpnLen && cursor < len(data); {
 				length := int(data[cursor])
 				cursor++
+				if cursor+length > len(data) {
+					break
+				}
 				parsed.alpn = append(parsed.alpn, string(data[cursor:cursor+length]))
 				cursor += length
-				index = cursor
 			}
 		case 51:
 			if len(data) < 2 {
@@ -136,41 +138,23 @@ func TestAntigravityClientHelloMatchesNativeGo128Shape(t *testing.T) {
 	if !slices.Equal(got.sigalgs, wantSigalgs) {
 		t.Fatalf("signature algorithms = %v, want %v", got.sigalgs, wantSigalgs)
 	}
-	if len(got.keyShares) != 2 || got.keyShares[4588] != 1216 || got.keyShares[29] != 32 {
-		t.Fatalf("key shares = %v, want {4588:1216, 29:32}", got.keyShares)
+	if len(got.keyShares) != 2 || got.keyShares[4588] != 1216 || got.keyShares[24] != 97 {
+		t.Fatalf("key shares = %v, want {4588:1216, 24:97}", got.keyShares)
 	}
 	if !slices.Equal(got.alpn, []string{"http/1.1"}) {
 		t.Fatalf("ALPN = %v, want [http/1.1]", got.alpn)
 	}
 }
 
-func TestAntigravityTLSFingerprintIsStableAndDistinctPerAccount(t *testing.T) {
-	authA := antigravityAuthWithIDAndProxy("tls-fp-a", "")
-	profileA := testAntigravityClientProfile("agp-fp-a")
-	authA.Metadata["client_profile"] = profileA
-	authB := antigravityAuthWithIDAndProxy("tls-fp-b", "")
-	profileB := testAntigravityClientProfile("agp-fp-b")
-	authB.Metadata["client_profile"] = profileB
+func TestAntigravityClientHelloIsNativeForAllAccounts(t *testing.T) {
+	authA := antigravityAuthWithIDAndProxy("native-all-a", "")
+	authA.Metadata["client_profile"] = testAntigravityClientProfile("agp-native-a")
+	authB := antigravityAuthWithIDAndProxy("native-all-b", "")
+	authB.Metadata["client_profile"] = testAntigravityClientProfile("agp-native-b")
 
-	rawA1 := captureAntigravityClientHello(t, authA)
-	rawA2 := captureAntigravityClientHello(t, authA)
+	rawA := captureAntigravityClientHello(t, authA)
 	rawB := captureAntigravityClientHello(t, authB)
-	ja3A1, _ := parseClientHelloJA3(t, rawA1)
-	ja3A2, _ := parseClientHelloJA3(t, rawA2)
-	ja3B, _ := parseClientHelloJA3(t, rawB)
-	if ja3A1 != ja3A2 {
-		t.Fatalf("same account produced unstable JA3: %q vs %q", ja3A1, ja3A2)
-	}
-	if ja3A1 == ja3B {
-		t.Fatalf("different accounts share JA3 %q", ja3A1)
-	}
-	ja4A := computeAntigravityJA4(t, rawA1)
-	ja4B := computeAntigravityJA4(t, rawB)
-	if ja4A == ja4B {
-		t.Fatalf("different accounts share JA4 %q", ja4A)
-	}
-
-	parsedA := parseAntigravityClientHello(t, rawA1)
+	parsedA := parseAntigravityClientHello(t, rawA)
 	parsedB := parseAntigravityClientHello(t, rawB)
 	for name, pair := range map[string][2][]uint16{
 		"ciphers":    {parsedA.ciphers, parsedB.ciphers},
@@ -178,68 +162,57 @@ func TestAntigravityTLSFingerprintIsStableAndDistinctPerAccount(t *testing.T) {
 		"groups":     {parsedA.groups, parsedB.groups},
 		"sigalgs":    {parsedA.sigalgs, parsedB.sigalgs},
 	} {
-		left, right := slices.Clone(pair[0]), slices.Clone(pair[1])
-		slices.Sort(left)
-		slices.Sort(right)
-		if !slices.Equal(left, right) {
-			t.Fatalf("%s set changed by fingerprint rotation: %v vs %v", name, pair[0], pair[1])
+		if !slices.Equal(pair[0], pair[1]) {
+			t.Fatalf("%s differ between accounts: %v vs %v", name, pair[0], pair[1])
 		}
 	}
-	if parsedA.keyShares[4588] != parsedB.keyShares[4588] || parsedA.keyShares[29] != parsedB.keyShares[29] {
-		t.Fatalf("key share groups changed by fingerprint rotation: %v vs %v", parsedA.keyShares, parsedB.keyShares)
+	if len(parsedA.keyShares) != 2 || parsedA.keyShares[4588] != 1216 || parsedA.keyShares[24] != 97 {
+		t.Fatalf("account A key shares = %v, want native {4588:1216, 24:97}", parsedA.keyShares)
 	}
-
-	seenJA4 := map[string]struct{}{ja4A: {}, ja4B: {}}
-	for index := 0; index < 8; index++ {
-		id := fmt.Sprintf("agp-fp-many-%d", index)
-		auth := antigravityAuthWithIDAndProxy("tls-fp-many-"+id, "")
-		auth.Metadata["client_profile"] = testAntigravityClientProfile(id)
-		ja4 := computeAntigravityJA4(t, captureAntigravityClientHello(t, auth))
-		if _, duplicate := seenJA4[ja4]; duplicate {
-			t.Fatalf("JA4 collision %q across accounts", ja4)
-		}
-		seenJA4[ja4] = struct{}{}
+	ja3A, md5A := parseClientHelloJA3(t, rawA)
+	ja3B, md5B := parseClientHelloJA3(t, rawB)
+	if ja3A != ja3B || md5A != md5B {
+		t.Fatalf("accounts no longer share the native JA3: %q/%q vs %q/%q", ja3A, md5A, ja3B, md5B)
+	}
+	const wantMD5 = "ad78022f52a81838af561896e55fa384"
+	if md5A != wantMD5 {
+		t.Fatalf("JA3 digest = %q, want native %q", md5A, wantMD5)
 	}
 }
 
-func computeAntigravityJA4(t *testing.T, raw []byte) string {
-	t.Helper()
-	parsed := parseAntigravityClientHello(t, raw)
-	sortedCiphers := slices.Clone(parsed.ciphers)
-	slices.Sort(sortedCiphers)
-	cipherHex := make([]string, len(sortedCiphers))
-	for index, cipher := range sortedCiphers {
-		cipherHex[index] = fmt.Sprintf("%04x", cipher)
-	}
-	ja4B := sha256.Sum256([]byte(strings.Join(cipherHex, ",")))
+func TestAntigravityClientHelloHandshakesWithHybridAndP384KeyShares(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		curves []tls.CurveID
+	}{
+		{name: "x25519mlkem768", curves: []tls.CurveID{tls.X25519MLKEM768}},
+		{name: "p384", curves: []tls.CurveID{tls.CurveP384}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			server.TLS = &tls.Config{
+				MinVersion:       tls.VersionTLS13,
+				MaxVersion:       tls.VersionTLS13,
+				CurvePreferences: tc.curves,
+			}
+			server.StartTLS()
+			defer server.Close()
 
-	extensions := make([]uint16, 0, len(parsed.extensions))
-	for _, ext := range parsed.extensions {
-		if ext == 0 || ext == 16 {
-			continue
-		}
-		extensions = append(extensions, ext)
+			base := http.DefaultTransport.(*http.Transport).Clone()
+			base.Proxy = nil
+			base.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", base)
+			client := newAntigravityHTTPClient(ctx, nil, antigravityAuthWithIDAndProxy("tls-handshake-"+tc.name, ""), 0)
+			response, errDo := client.Get(server.URL)
+			if errDo != nil {
+				t.Fatalf("handshake with %s key share failed: %v", tc.name, errDo)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204", response.StatusCode)
+			}
+		})
 	}
-	slices.Sort(extensions)
-	extHex := make([]string, len(extensions))
-	for index, ext := range extensions {
-		extHex[index] = fmt.Sprintf("%04x", ext)
-	}
-	sigHex := make([]string, len(parsed.sigalgs))
-	for index, sig := range parsed.sigalgs {
-		sigHex[index] = fmt.Sprintf("%04x", sig)
-	}
-	ja4C := sha256.Sum256([]byte(strings.Join(extHex, ",") + "_" + strings.Join(sigHex, ",")))
-	alpnTag := "00"
-	if len(parsed.alpn) > 0 && len(parsed.alpn[0]) > 0 {
-		first := parsed.alpn[0]
-		alpnTag = string([]byte{first[0], first[len(first)-1]})
-	}
-	return fmt.Sprintf("t13d%02d%02d%s_%s_%s",
-		len(parsed.ciphers),
-		len(parsed.extensions),
-		alpnTag,
-		hex.EncodeToString(ja4B[:])[:12],
-		hex.EncodeToString(ja4C[:])[:12],
-	)
 }
