@@ -419,7 +419,7 @@ func TestAntigravityModelProbeIntegratesV1AlphaControlPlaneAndPublishesKV(t *tes
 
 		cfg := &config.Config{}
 		cfg.Antigravity.AICodeEndpointMode = "v1alpha"
-		cfg.Antigravity.SkipRefreshOnTOSViolation = true
+		cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 		svc := &Service{cfg: cfg}
 		cred := antigravityTestAuth("tos-skip-aicode", v1internalSrv.URL)
 		cred.Status = coreauth.StatusError

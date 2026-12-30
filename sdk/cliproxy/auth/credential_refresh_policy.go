@@ -20,7 +20,7 @@ func RefreshPolicyForConfig(cfg *config.Config) RefreshPolicy {
 		return RefreshPolicy{}
 	}
 	lead, _ := time.ParseDuration(cfg.Antigravity.RefreshLead)
-	return RefreshPolicy{SkipAntigravityTOS: cfg.Antigravity.SkipRefreshOnTOSViolation, mode: strings.ToLower(strings.TrimSpace(cfg.Antigravity.RefreshMode)), lead: lead}
+	return RefreshPolicy{SkipAntigravityTOS: cfg.AntigravitySkipRefreshOnTOSViolationEnabled(), mode: strings.ToLower(strings.TrimSpace(cfg.Antigravity.RefreshMode)), lead: lead}
 }
 
 // Background reports whether proactive refresh should be scheduled for the provider.

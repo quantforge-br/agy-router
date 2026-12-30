@@ -647,6 +647,9 @@ func run() (exitStatus int) {
 	} else {
 		cfg.AuthDir = resolvedAuthDir
 	}
+	for _, warning := range config.AntigravitySafetyWarnings(cfg, cfg.AuthDir) {
+		log.Warnf("antigravity safety: %s (%s)", warning.Message, warning.Field)
+	}
 	githubauth.SetToken(cfg.GitHubToken)
 	managementasset.SetCurrentConfig(cfg)
 

@@ -14,17 +14,21 @@ import (
 )
 
 func antigravityVerificationTestAuth(id string, verified bool) *Auth {
+	metadata := map[string]any{
+		"email":         id + "@example.com",
+		"access_token":  "access-token",
+		"refresh_token": "refresh-token",
+		"expired":       time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+	if verified {
+		metadata[InferenceVerifiedMetadataKey] = true
+	}
 	return &Auth{
 		ID:                id,
 		Provider:          "antigravity",
 		Status:            StatusActive,
 		InferenceVerified: verified,
-		Metadata: map[string]any{
-			"email":         id + "@example.com",
-			"access_token":  "access-token",
-			"refresh_token": "refresh-token",
-			"expired":       time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-		},
+		Metadata:          metadata,
 	}
 }
 
@@ -146,6 +150,29 @@ func TestAntigravityVerificationMetadataSyncRestoreAndReloginReset(t *testing.T)
 	RestoreVerificationStateFromMetadata(restored)
 	if !restored.InferenceVerified || !restored.LastInferenceVerifiedAt.Equal(verifiedAt) {
 		t.Fatalf("restored verification = (%v, %v), want (true, %v)", restored.InferenceVerified, restored.LastInferenceVerifiedAt, verifiedAt)
+	}
+
+	// Fresh restoration is strict: a runtime-only true value without the
+	// persisted marker must be cleared instead of surviving a registration/load.
+	stale := &Auth{
+		Provider:                "antigravity",
+		InferenceVerified:       true,
+		LastInferenceVerifiedAt: verifiedAt,
+		Metadata:                map[string]any{"email": "stale@example.com"},
+	}
+	RestoreVerificationStateFromMetadata(stale)
+	if stale.InferenceVerified || !stale.LastInferenceVerifiedAt.IsZero() {
+		t.Fatalf("stale runtime verification survived restore: (%v, %v), want (false, zero)", stale.InferenceVerified, stale.LastInferenceVerifiedAt)
+	}
+	staleFalse := &Auth{
+		Provider:                "antigravity",
+		InferenceVerified:       true,
+		LastInferenceVerifiedAt: verifiedAt,
+		Metadata:                map[string]any{InferenceVerifiedMetadataKey: false},
+	}
+	RestoreVerificationStateFromMetadata(staleFalse)
+	if staleFalse.InferenceVerified || !staleFalse.LastInferenceVerifiedAt.IsZero() {
+		t.Fatalf("explicit false marker did not clear runtime verification: (%v, %v)", staleFalse.InferenceVerified, staleFalse.LastInferenceVerifiedAt)
 	}
 
 	account.InferenceVerified = false

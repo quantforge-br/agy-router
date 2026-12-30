@@ -346,10 +346,8 @@ type AntigravityConfig struct {
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
 	// TOSPauseWindow controls the pool-wide protective pause armed after the first
-	// 403 TOS_VIOLATION. Defaults to "0" (disabled), so only the violating
-	// credential is deactivated unless a positive Go duration string (e.g. "6h")
-	// is explicitly configured. Set to "0", "off", "false", "none", or
-	// "disabled" to explicitly disable the pause.
+	// 403 TOS_VIOLATION. Defaults to "24h" when omitted. Set to "0", "off",
+	// "false", "none", or "disabled" to explicitly disable the pause.
 	TOSPauseWindow string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
 
 	// AICodeEndpointMode selects the upstream Antigravity inference protocol.
@@ -359,8 +357,9 @@ type AntigravityConfig struct {
 
 	// SkipRefreshOnTOSViolation disables periodic background OAuth /token refresh
 	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
-	// false to preserve existing self-healing refresh behavior.
-	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
+	// true when omitted; set false explicitly to preserve background refresh for
+	// suspended credentials.
+	SkipRefreshOnTOSViolation *bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
 
 	// RequireInferenceVerification keeps Antigravity credentials out of
 	// selection until they have completed a real inference response

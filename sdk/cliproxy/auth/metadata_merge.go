@@ -108,8 +108,19 @@ func mergeExistingAntigravityClientProfile(target *Auth, existingMap map[string]
 	}
 	targetProfile, okTarget := antigravity.ProfileForMetadata(target.Metadata)
 	if !okTarget {
-		// Without a valid freshly generated profile, leave the existing value
-		// for the generic copy loop below.
+		// Without a valid freshly generated profile, preserve the existing
+		// installation identity explicitly. Leaving a malformed target value in
+		// place would otherwise survive because the generic copy loop only fills
+		// absent keys.
+		encoded, errMarshal := json.Marshal(existingProfile)
+		if errMarshal != nil {
+			return
+		}
+		var asMap map[string]any
+		if errUnmarshal := json.Unmarshal(encoded, &asMap); errUnmarshal != nil {
+			return
+		}
+		target.Metadata["client_profile"] = asMap
 		return
 	}
 	merged := existingProfile

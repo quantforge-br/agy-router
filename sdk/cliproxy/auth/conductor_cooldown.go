@@ -5622,7 +5622,7 @@ func (m *Manager) antigravityRefreshPolicy(auth *Auth) RefreshPolicy {
 }
 
 func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {
-	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation
+	return cfg != nil && cfg.AntigravitySkipRefreshOnTOSViolationEnabled()
 }
 
 func (m *Manager) skipAntigravityTOSRefresh() bool {
@@ -5802,6 +5802,12 @@ func persistTOSViolationMetadata(auth *Auth, err *Error) {
 		auth.Metadata = make(map[string]any)
 	}
 	auth.Metadata[antigravityTOSDisabledReasonKey] = antigravityTOSDisabledReason
+	// A terminal TOS state must not preserve stale verification markers that
+	// could be reused if the credential is later re-enabled.
+	auth.InferenceVerified = false
+	auth.LastInferenceVerifiedAt = time.Time{}
+	delete(auth.Metadata, InferenceVerifiedMetadataKey)
+	delete(auth.Metadata, LastInferenceVerifiedAtMetadataKey)
 	if err == nil || len(err.Metadata) == 0 {
 		return
 	}

@@ -29,8 +29,8 @@ const antigravityCountTokensMaxResponseBytes = 1 << 20
 // CountTokens counts tokens for the given request using the Antigravity API.
 func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if antigravityInTOSPause(e.cfg, auth) {
-		return cliproxyexecutor.Response{}, newAntigravityTOSPauseStatusErr()
+	if errPause := antigravityTOSPauseGuard(e.cfg, auth); errPause != nil {
+		return cliproxyexecutor.Response{}, errPause
 	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
@@ -133,7 +133,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	// No httpReq.Close: keep the shared Antigravity connection pool usable.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+prepared.token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
+	httpReq.Header.Set("User-Agent", resolveUserAgentForContext(ctx, auth, e.cfg))
 	if auth != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") && !cliproxyauth.IsAntigravityAICodeHost(requestURL.String()) {
 		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
 	}
@@ -146,6 +146,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	applyNativeIngressUserAgent(ctx, auth, httpReq)
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), requestURL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}

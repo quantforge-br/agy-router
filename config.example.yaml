@@ -1427,17 +1427,23 @@ oauth:
       #   enabled: false             # whether to enable connection pooling (default: false)
       #   idle-conn-timeout: "30s"    # idle keep-alive timeout (default: 30s, capped at 210s)
       #   max-idle-conns-per-host: 2  # max idle connections per host per credential (default: 2; <= 0 disables idle pooling)
-      # tos-pause-window: "0"         # optional: pool-wide protective pause after the first 403 TOS_VIOLATION
-                                    # (default "0" = disabled; set a positive duration such as "6h" to enable pool-wide pause)
+      # Production safety baseline for Antigravity deployments:
+      #   require-inference-verification: true
+      #   tos-pause-window: "24h"
+      #   skip-refresh-on-tos-violation: true
+      # together with routing.session-affinity: true and session-affinity-ttl: "24h".
+      # -check-config reports advisories when these protections are disabled.
+      # tos-pause-window: "24h"       # optional: pool-wide protective pause after the first 403 TOS_VIOLATION
+                                    # (default "24h"; set "0"/"off"/"disabled" to explicitly disable the pool-wide pause)
       # aicode-endpoint-mode: "v1internal" # optional: upstream inference protocol ("v1internal" | "auto" | "v1alpha")
                                          # (default "v1internal"; "auto" also requires an upstream migration or endpoint flag, not just auth/aicode scope)
                                          # ("v1alpha" prefers the v1alpha directory; authentication, permission, location, and quota denials never trigger directory fallback)
                                          # (overridden by USE_AICODE=true|false)
       # Administrators can set ANTIGRAVITY_MODEL_ENDPOINT_URL for v1internal or AICODE_ENDPOINT_URL for v1alpha.
       # These are trusted service-wide origins. Endpoint URLs in credential metadata are not used.
-      # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
+      # skip-refresh-on-tos-violation: true # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
-                                             # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+                                             # (default true; set false explicitly to preserve self-healing refresh; explicit manual force-refresh still works)
       # require-inference-verification: true    # optional: keep Antigravity credentials out of selection until they complete a real
                                                 # inference response via POST /v8/management/credentials/verify (default true)
       # refresh-mode: proactive                 # lazy refreshes on demand instead of in the background

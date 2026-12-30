@@ -301,6 +301,73 @@ func TestCheckConfigSupportsAllRoutingStrategyAliases(t *testing.T) {
 	}
 }
 
+func TestCheckConfigReportsAntigravitySafetyWarnings(t *testing.T) {
+	dir := t.TempDir()
+	unsafePath := filepath.Join(dir, "unsafe.yaml")
+	unsafeRaw := `config-version: 8
+server:
+  host: 127.0.0.1
+  port: 8317
+oauth:
+  providers:
+    antigravity:
+      require-inference-verification: false
+      tos-pause-window: "0"
+      skip-refresh-on-tos-violation: false
+routing:
+  session-affinity: false
+`
+	if errWrite := os.WriteFile(unsafePath, []byte(unsafeRaw), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	report := CheckConfig(unsafePath)
+	if !report.Valid {
+		t.Fatalf("unsafe Antigravity config should remain loadable with warnings, errors=%+v", report.Errors)
+	}
+	found := map[string]bool{}
+	for _, warning := range report.Warnings {
+		found[warning.Code] = true
+	}
+	for _, want := range []string{
+		"antigravity_verification_gate_disabled",
+		"antigravity_tos_pause_disabled",
+		"antigravity_tos_refresh_suppression_disabled",
+		"antigravity_session_affinity_disabled",
+	} {
+		if !found[want] {
+			t.Fatalf("missing warning %q in %+v", want, report.Warnings)
+		}
+	}
+
+	safePath := filepath.Join(dir, "safe.yaml")
+	safeRaw := `config-version: 8
+server:
+  host: 127.0.0.1
+  port: 8317
+oauth:
+  providers:
+    antigravity:
+      require-inference-verification: true
+      tos-pause-window: "24h"
+      skip-refresh-on-tos-violation: true
+routing:
+  session-affinity: true
+  session-affinity-ttl: "24h"
+`
+	if errWrite := os.WriteFile(safePath, []byte(safeRaw), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	safeReport := CheckConfig(safePath)
+	if !safeReport.Valid {
+		t.Fatalf("safe Antigravity config invalid: %+v", safeReport.Errors)
+	}
+	for _, warning := range safeReport.Warnings {
+		if strings.HasPrefix(warning.Code, "antigravity_") {
+			t.Fatalf("safe Antigravity config emitted warning: %+v", warning)
+		}
+	}
+}
+
 func TestCheckConfigRedactsSecretsInParseAndValidationErrors(t *testing.T) {
 	tests := []struct {
 		name         string

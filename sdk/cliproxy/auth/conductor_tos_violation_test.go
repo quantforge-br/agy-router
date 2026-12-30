@@ -115,6 +115,51 @@ func TestMarkResult_TOSViolation_DisablesCredential(t *testing.T) {
 	}
 }
 
+func TestMarkResult_TOSViolationClearsPersistedInferenceVerification(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	ctx := context.Background()
+	verifiedAt := time.Now().UTC().Add(-time.Hour)
+	auth := &Auth{
+		ID:                      "tos-verified-marker",
+		Provider:                "antigravity",
+		Status:                  StatusActive,
+		InferenceVerified:       true,
+		LastInferenceVerifiedAt: verifiedAt,
+		Metadata: map[string]any{
+			InferenceVerifiedMetadataKey:       true,
+			LastInferenceVerifiedAtMetadataKey: verifiedAt.Format(time.RFC3339Nano),
+		},
+	}
+	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	manager.MarkResult(ctx, Result{
+		AuthID:          auth.ID,
+		Provider:        "antigravity",
+		Model:           "gemini-3-pro",
+		Success:         false,
+		CredentialScope: true,
+		Error: &Error{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "tos_violation",
+			Message:    "TOS_VIOLATION",
+		},
+	})
+	updated, ok := manager.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("auth not found after TOS MarkResult")
+	}
+	if updated.InferenceVerified || !updated.LastInferenceVerifiedAt.IsZero() {
+		t.Fatalf("TOS result kept verification: (%v, %v), want cleared", updated.InferenceVerified, updated.LastInferenceVerifiedAt)
+	}
+	if _, exists := updated.Metadata[InferenceVerifiedMetadataKey]; exists {
+		t.Fatal("TOS result kept inference_verified metadata")
+	}
+	if _, exists := updated.Metadata[LastInferenceVerifiedAtMetadataKey]; exists {
+		t.Fatal("TOS result kept last_inference_verified_at metadata")
+	}
+}
+
 // TestMarkResult_NonTOS403_StillCools confirms the generic 403 path is
 // unchanged: a plain PERMISSION_DENIED without the tos_violation code must
 // continue to apply the 30-minute cooldown rather than deactivating.

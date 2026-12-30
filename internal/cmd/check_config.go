@@ -184,6 +184,14 @@ func CheckConfig(configPath string) CheckConfigReport {
 
 	validateListenerAndTLS(cfg, &report)
 	routingSummary := validateRoutingAndRoutes(cfg, &report)
+	for _, warning := range config.AntigravitySafetyWarnings(cfg, cfg.AuthDir) {
+		report.Warnings = append(report.Warnings, CheckConfigDiagnostic{
+			Stage:   "security",
+			Code:    warning.Code,
+			Field:   warning.Field,
+			Message: warning.Message,
+		})
+	}
 
 	exampleKeys := safemode.ExampleAPIKeys(cfg.APIKeys)
 	if len(exampleKeys) > 0 {

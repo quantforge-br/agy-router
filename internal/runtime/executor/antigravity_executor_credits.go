@@ -21,11 +21,13 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gofrs/flock"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -2137,7 +2139,7 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 		BaseURL:      aicodeBaseURL,
 		AccessToken:  aicodeToken,
 		QuotaProject: quotaProject,
-		UserAgent:    resolveLoadCodeAssistUserAgent(auth, e.cfg),
+		UserAgent:    resolveLoadCodeAssistUserAgentForContext(probeCtx, auth, e.cfg),
 		AuthMode:     helps.AntigravityAuthMode(auth),
 		HTTPClient:   tracedClient,
 	})
@@ -2566,7 +2568,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		return nil
 	}
 
-	userAgent := resolveLoadCodeAssistUserAgent(auth, e.cfg)
+	userAgent := resolveLoadCodeAssistUserAgentForContext(loadCtx, auth, e.cfg)
 	loadReqDoc := ojson.NewDocString("{}")
 	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
 	loadReqBody := loadReqDoc.Bytes()
@@ -2587,6 +2589,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		httpReq.Host = host
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes, http.Header{})
+	applyNativeIngressUserAgent(loadCtx, auth, httpReq)
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), endpointURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -3045,6 +3048,7 @@ var antigravityTOSPauseUntil sync.Map
 const antigravityTOSPauseKVKey = "cpa:antigravity:tos-pause:until"
 
 const antigravityTOSPauseFileName = ".antigravity-tos-pause-until"
+const antigravityTOSPauseLockSuffix = ".lock"
 
 // antigravityTOSPauseWindow resolves the configured protective pause window.
 // Defaults to disabled (0) so a TOS_VIOLATION only deactivates the offending
@@ -3069,9 +3073,6 @@ func antigravityTOSPauseWindow(cfg *config.Config) (time.Duration, bool) {
 }
 
 func antigravityTOSPauseKey(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
 	_ = auth
 	return "pool"
 }
@@ -3087,18 +3088,24 @@ func markAntigravityTOSPause(cfg *config.Config, auth *cliproxyauth.Auth) {
 	until := time.Now().Add(window)
 	key := antigravityTOSPauseKey(auth)
 	antigravityTOSPauseUntil.Store(key, until)
-	persistAntigravityTOSPause(cfg, until)
+	durable := true
+	if errPersist := persistAntigravityTOSPause(cfg, until); errPersist != nil {
+		durable = false
+		log.Errorf("antigravity executor: persist tos pause error: %v", errPersist)
+	}
 	if client, homeMode, errClient := currentAntigravityKVClient(); homeMode {
 		if errClient != nil {
+			durable = false
 			log.Errorf("antigravity executor: home kv tos pause write error: %v", errClient)
-			return
-		}
-		payload := []byte(strconv.FormatInt(until.UnixNano(), 10))
-		if _, errSet := client.KVSet(context.Background(), antigravityTOSPauseKVKey, payload, homekv.KVSetOptions{EX: window + 5*time.Second}); errSet != nil {
-			log.Errorf("antigravity executor: home kv tos pause write error: %v", errSet)
+		} else {
+			payload := []byte(strconv.FormatInt(until.UnixNano(), 10))
+			if _, errSet := client.KVSet(context.Background(), antigravityTOSPauseKVKey, payload, homekv.KVSetOptions{EX: window + 5*time.Second}); errSet != nil {
+				durable = false
+				log.Errorf("antigravity executor: home kv tos pause write error: %v", errSet)
+			}
 		}
 	}
-	log.Warnf("antigravity executor: TOS_VIOLATION pause armed for %s (pool-wide until %s)", window, until.Format(time.RFC3339))
+	log.Warnf("antigravity executor: TOS_VIOLATION pause armed for %s (pool-wide until %s, durable=%t)", window, until.Format(time.RFC3339), durable)
 }
 
 func antigravityTOSPauseFilePath(cfg *config.Config) string {
@@ -3117,41 +3124,44 @@ var antigravityTOSPausePersistMu sync.Mutex
 // persistAntigravityTOSPause stores the pool-wide pause deadline on the
 // persistent auth volume so a standalone router restart or deploy does not
 // silently clear an active TOS protective pause.
-func persistAntigravityTOSPause(cfg *config.Config, until time.Time) {
+func persistAntigravityTOSPause(cfg *config.Config, until time.Time) error {
 	path := antigravityTOSPauseFilePath(cfg)
 	if path == "" || until.IsZero() {
-		return
+		return errors.New("antigravity TOS pause state unavailable: cannot resolve pause file path")
+	}
+	dir := filepath.Dir(path)
+	if info, errStat := os.Stat(dir); errStat != nil || !info.IsDir() {
+		if errStat != nil {
+			return fmt.Errorf("pause state directory unavailable: %w", errStat)
+		}
+		return fmt.Errorf("pause state directory unavailable: %s is not a directory", dir)
 	}
 	antigravityTOSPausePersistMu.Lock()
 	defer antigravityTOSPausePersistMu.Unlock()
-	if existing, okExisting := readAntigravityTOSPauseFile(path); okExisting && existing.After(until) {
-		return
+	lock := flock.New(path+antigravityTOSPauseLockSuffix, flock.SetPermissions(0o600))
+	if errLock := lock.Lock(); errLock != nil {
+		return fmt.Errorf("lock pause state: %w", errLock)
 	}
-	dir := filepath.Dir(path)
-	tmp, errCreate := os.CreateTemp(dir, ".antigravity-tos-pause-*")
-	if errCreate != nil {
-		log.Warnf("antigravity executor: persist tos pause error: %v", errCreate)
-		return
+	defer func() {
+		if errClose := lock.Close(); errClose != nil {
+			log.Warnf("antigravity executor: release tos pause lock error: %v", errClose)
+		}
+	}()
+	existing, okExisting, errExisting := readAntigravityTOSPauseFileStrict(path)
+	if errExisting != nil {
+		return fmt.Errorf("refuse to overwrite unreadable pause state: %w", errExisting)
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if errChmod := tmp.Chmod(0o600); errChmod != nil {
-		_ = tmp.Close()
-		log.Warnf("antigravity executor: persist tos pause chmod error: %v", errChmod)
-		return
+	if okExisting && existing.After(until) {
+		return nil
 	}
-	if _, errWrite := tmp.WriteString(strconv.FormatInt(until.UnixNano(), 10) + "\n"); errWrite != nil {
-		_ = tmp.Close()
-		log.Warnf("antigravity executor: persist tos pause write error: %v", errWrite)
-		return
+	raw := []byte(strconv.FormatInt(until.UnixNano(), 10) + "\n")
+	if errWrite := misc.WriteFileAtomic(path, raw, 0o600); errWrite != nil {
+		return errWrite
 	}
-	if errClose := tmp.Close(); errClose != nil {
-		log.Warnf("antigravity executor: persist tos pause close error: %v", errClose)
-		return
+	if errSync := misc.SyncDirectory(dir); errSync != nil {
+		return fmt.Errorf("sync pause state directory: %w", errSync)
 	}
-	if errRename := os.Rename(tmpName, path); errRename != nil {
-		log.Warnf("antigravity executor: persist tos pause rename error: %v", errRename)
-	}
+	return nil
 }
 
 func readAntigravityTOSPauseFile(path string) (time.Time, bool) {
@@ -3169,19 +3179,49 @@ func readAntigravityTOSPauseFile(path string) (time.Time, bool) {
 	return time.Unix(0, untilNano), true
 }
 
-func loadAntigravityTOSPause(cfg *config.Config) (time.Time, bool) {
+func readAntigravityTOSPauseFileStrict(path string) (time.Time, bool, error) {
+	if strings.TrimSpace(path) == "" {
+		return time.Time{}, false, errors.New("antigravity TOS pause state unavailable: pause file path is empty")
+	}
+	raw, errRead := os.ReadFile(path)
+	if errRead != nil {
+		if errors.Is(errRead, os.ErrNotExist) {
+			return time.Time{}, false, nil
+		}
+		return time.Time{}, false, fmt.Errorf("read pause state: %w", errRead)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return time.Time{}, false, errors.New("parse pause state: empty file")
+	}
+	untilNano, errParse := strconv.ParseInt(trimmed, 10, 64)
+	if errParse != nil || untilNano <= 0 {
+		return time.Time{}, false, fmt.Errorf("parse pause state: invalid deadline %q", trimmed)
+	}
+	return time.Unix(0, untilNano), true, nil
+}
+
+func loadAntigravityTOSPauseState(cfg *config.Config) (time.Time, bool, error) {
 	path := antigravityTOSPauseFilePath(cfg)
 	if path == "" {
-		return time.Time{}, false
+		return time.Time{}, false, errors.New("antigravity TOS pause state unavailable: cannot resolve auth dir")
 	}
-	until, ok := readAntigravityTOSPauseFile(path)
+	until, ok, errRead := readAntigravityTOSPauseFileStrict(path)
+	if errRead != nil {
+		return time.Time{}, false, errRead
+	}
 	if !ok {
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
 	if !until.After(time.Now()) {
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
-	return until, true
+	return until, true, nil
+}
+
+func loadAntigravityTOSPause(cfg *config.Config) (time.Time, bool) {
+	until, ok, _ := loadAntigravityTOSPauseState(cfg)
+	return until, ok
 }
 
 // newAntigravityTOSPauseStatusErr builds the 503 error returned while the
@@ -3197,51 +3237,101 @@ func newAntigravityTOSPauseStatusErr() statusErr {
 	}
 }
 
-// antigravityInTOSPause reports whether the Antigravity pool is currently under
-// a protective TOS pause. The check is provider-scoped (any Antigravity
-// credential) and ignores per-credential identity.
-func antigravityInTOSPause(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+// newAntigravityTOSPauseStateUnavailableErr builds the fail-closed 503 returned
+// when the configured protective pause state cannot be read safely. It uses the
+// same request-scoped terminal marker so the conductor does not cool or rotate
+// healthy credentials while the durable state is degraded.
+func newAntigravityTOSPauseStateUnavailableErr(cause error) statusErr {
+	return statusErr{
+		code:          http.StatusServiceUnavailable,
+		msg:           "antigravity TOS pause state unavailable",
+		cause:         cause,
+		requestScoped: true,
+		tosPoolPaused: true,
+	}
+}
+
+func antigravityTOSPauseStatus(cfg *config.Config, auth *cliproxyauth.Auth) (bool, error) {
 	_, enabled := antigravityTOSPauseWindow(cfg)
 	if !enabled {
-		return false
+		return false, nil
 	}
 	key := antigravityTOSPauseKey(auth)
-	if key == "" {
-		return false
-	}
 	now := time.Now()
-	if value, ok := antigravityTOSPauseUntil.Load(key); ok {
-		if until, ok := value.(time.Time); ok && until.After(now) {
-			return true
+	for {
+		value, ok := antigravityTOSPauseUntil.Load(key)
+		if !ok {
+			break
+		}
+		if until, okCast := value.(time.Time); okCast && until.After(now) {
+			return true, nil
 		}
 		// Delete only if it is still the same expired value; a concurrent
 		// markAntigravityTOSPause may have already installed a newer deadline.
-		antigravityTOSPauseUntil.CompareAndDelete(key, value)
+		// If CompareAndDelete loses that race, re-check the map before falling
+		// through to durable storage so a newly armed pause cannot be bypassed.
+		if !antigravityTOSPauseUntil.CompareAndDelete(key, value) {
+			now = time.Now()
+			continue
+		}
+		break
 	}
-	if until, okPersisted := loadAntigravityTOSPause(cfg); okPersisted {
+	if until, okPersisted, errPersisted := loadAntigravityTOSPauseState(cfg); errPersisted != nil {
+		return false, errPersisted
+	} else if okPersisted {
 		antigravityTOSPauseUntil.Store(key, until)
-		return true
+		return true, nil
 	}
 	if client, homeMode, errClient := currentAntigravityKVClient(); homeMode {
 		if errClient != nil {
-			log.Errorf("antigravity executor: home kv tos pause read error: %v", errClient)
-			return false
+			return false, fmt.Errorf("antigravity TOS pause state unavailable: home kv client: %w", errClient)
 		}
 		raw, found, errGet := client.KVGet(context.Background(), antigravityTOSPauseKVKey)
-		if errGet != nil || !found {
-			return false
+		if errGet != nil {
+			return false, fmt.Errorf("antigravity TOS pause state unavailable: home kv read: %w", errGet)
+		}
+		if !found {
+			return false, nil
 		}
 		untilNano, errParse := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-		if errParse != nil {
-			return false
+		if errParse != nil || untilNano <= 0 {
+			return false, errors.New("antigravity TOS pause state unavailable: home kv deadline is invalid")
 		}
 		remaining := time.Unix(0, untilNano).Sub(now)
 		// An expired deadline is treated as absent; the KV EX ttl reclaims the
 		// key, so no explicit delete is needed (which could race a concurrent
 		// markAntigravityTOSPause writing a newer deadline).
-		return remaining > 0
+		return remaining > 0, nil
 	}
-	return false
+	return false, nil
+}
+
+func antigravityTOSPauseGuard(cfg *config.Config, auth *cliproxyauth.Auth) error {
+	active, errPause := antigravityTOSPauseStatus(cfg, auth)
+	if errPause != nil {
+		return newAntigravityTOSPauseStateUnavailableErr(errPause)
+	}
+	if active {
+		return newAntigravityTOSPauseStatusErr()
+	}
+	return nil
+}
+
+// AntigravityTOSPauseGuard checks the pool-wide TOS pause without requiring a
+// specific credential. Native ingress calls it before selection or preparation.
+func AntigravityTOSPauseGuard(cfg *config.Config) error {
+	return antigravityTOSPauseGuard(cfg, nil)
+}
+
+// antigravityInTOSPause reports whether the Antigravity pool is currently under
+// a protective TOS pause. The check is provider-scoped (any Antigravity
+// credential) and ignores per-credential identity.
+func antigravityInTOSPause(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+	active, errPause := antigravityTOSPauseStatus(cfg, auth)
+	if errPause != nil {
+		return true
+	}
+	return active
 }
 
 // redactTOSAppealURL strips query parameters and fragments from an appeal URL

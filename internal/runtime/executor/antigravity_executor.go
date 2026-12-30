@@ -1447,8 +1447,8 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if ctx == nil {
 		ctx = req.Context()
 	}
-	if antigravityInTOSPause(e.cfg, auth) {
-		return nil, newAntigravityTOSPauseStatusErr()
+	if errPause := antigravityTOSPauseGuard(e.cfg, auth); errPause != nil {
+		return nil, errPause
 	}
 	httpReq := req.WithContext(ctx)
 
@@ -1487,7 +1487,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	}
 
 	// Content-Length is managed automatically by Go's http.Client from the Body
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
+	httpReq.Header.Set("User-Agent", resolveUserAgentForContext(ctx, auth, e.cfg))
 	if httpReq.URL != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
 		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
 	}
@@ -1502,6 +1502,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	applyNativeIngressUserAgent(ctx, auth, httpReq)
 	if httpReq.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), httpReq.URL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}

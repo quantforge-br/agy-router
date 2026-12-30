@@ -48,13 +48,12 @@ type nativeIngressAffinityEntry struct {
 
 // nativeIngressAffinityState carries short-lived routing continuity between
 // auxiliary ingress RPCs (catalog/quota/ACL/analytics) and the account that
-// served the related generation session or trajectory. The authoritative
-// session binding remains in the session-affinity selector; these maps only
-// supply the preferred account when a request has no session identifier.
+// served the related generation session. The authoritative session binding
+// remains in the session-affinity selector; this map only supplies the
+// preferred account when a request has no session identifier.
 type nativeIngressAffinityState struct {
-	mu           sync.Mutex
-	clients      map[string]nativeIngressAffinityEntry
-	trajectories map[string]nativeIngressAffinityEntry
+	mu      sync.Mutex
+	clients map[string]nativeIngressAffinityEntry
 }
 
 // nativeIngressConcurrencyGate bounds simultaneous native ingress requests so
@@ -144,6 +143,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	if s == nil || c == nil || c.Request == nil || c.Request.URL == nil {
 		return
 	}
+	c.Request = c.Request.WithContext(executor.WithAntigravityNativeIngress(c.Request.Context()))
 	cfg := s.getConfig()
 	if cfg == nil || !cfg.Ingress.IsEnabled() {
 		writeNativeError(c, http.StatusNotFound, "native ingress disabled")
@@ -169,6 +169,14 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	}
 	if s.handlers.AuthManager.HomeEnabled() {
 		writeNativeError(c, http.StatusServiceUnavailable, "native ingress unavailable while Home mode is enabled")
+		return
+	}
+	if errPause := executor.AntigravityTOSPauseGuard(cfg); errPause != nil {
+		status := nativeStatusFromError(errPause)
+		if status == 0 {
+			status = http.StatusServiceUnavailable
+		}
+		writeNativeError(c, status, errPause.Error())
 		return
 	}
 	path := c.Request.URL.Path
@@ -214,7 +222,15 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	if clientID != "" && strings.TrimSpace(selectionHeaders.Get("X-Session-ID")) == "" && statelessControl {
 		selectionHeaders.Set("X-Session-ID", "client:"+clientID)
 	}
-	trajectoryOwnerAuthID := s.lookupNativeIngressTrajectoryAuth(trajectoryID)
+	var trajectoryOwnerAuthID string
+	if strings.TrimSpace(trajectoryID) != "" {
+		owner, errOwner := s.trajectoryStore().lookup(trajectoryID)
+		if errOwner != nil {
+			writeNativeError(c, http.StatusServiceUnavailable, errOwner.Error())
+			return
+		}
+		trajectoryOwnerAuthID = owner
+	}
 	preferredAuthID := ""
 	if trajectoryOwnerAuthID == "" {
 		switch {
@@ -249,63 +265,158 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	}
 	pool := cfg.IngressPool()
 	maxRetry := manager.MaxRetryCredentials()
+	maxAttempts := maxRetry
+	if strings.TrimSpace(trajectoryID) != "" && maxAttempts <= 0 {
+		// Same-owner retries are bounded even when cross-credential retries are
+		// unlimited; a trajectory never falls back to another account.
+		maxAttempts = 2
+	}
 	tried := make(map[string]struct{})
 	var lastResponse *nativeIngressAttempt
 	var lastErr error
 
+selectionLoop:
 	for attempt := 0; ; attempt++ {
-		if maxRetry > 0 && attempt >= maxRetry {
+		if maxAttempts > 0 && attempt >= maxAttempts {
 			break
 		}
-		selected, errSelect := s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool, path, pinAssertion, preferredAuthID, trajectoryOwnerAuthID)
-		if errSelect != nil {
-			if lastResponse != nil {
-				writeNativeIngressAttempt(c, lastResponse)
-				return
-			}
-			if lastErr != nil {
-				status := nativeStatusFromError(lastErr)
-				if status == 0 {
-					status = http.StatusBadGateway
-				}
-				writeNativeError(c, status, lastErr.Error())
-				return
-			}
-			status := http.StatusServiceUnavailable
-			if authErr, ok := errSelect.(*coreauth.Error); ok && authErr.HTTPStatus >= 400 {
-				status = authErr.HTTPStatus
-			}
-			writeNativeError(c, status, errSelect.Error())
-			return
-		}
-		if selected == nil {
-			break
-		}
-		tried[selected.ID] = struct{}{}
-
-		if preparer != nil && preparer.ShouldPrepareRequestAuth(selected) {
-			authBeforePrepare := selected.Clone()
-			prepared, errPrep := manager.PrepareRequestAuth(c.Request.Context(), preparer, selected)
-			if errPrep != nil {
-				if c.Request.Context().Err() != nil {
+		var selected *coreauth.Auth
+		var pendingClaimRelease func()
+		for {
+			if strings.TrimSpace(trajectoryID) != "" && trajectoryOwnerAuthID == "" && pendingClaimRelease == nil {
+				releaseClaim, errClaim := s.trajectoryStore().claimFirstOwner(c.Request.Context(), trajectoryID)
+				if errClaim != nil {
+					if c.Request.Context().Err() != nil {
+						writeNativeError(c, http.StatusGatewayTimeout, "client disconnected")
+					} else {
+						writeNativeError(c, http.StatusServiceUnavailable, errClaim.Error())
+					}
 					return
 				}
-				status := nativeStatusFromError(errPrep)
-				if status == 0 {
-					status = http.StatusBadGateway
+				pendingClaimRelease = releaseClaim
+				owner, errOwner := s.trajectoryStore().lookup(trajectoryID)
+				if errOwner != nil {
+					pendingClaimRelease()
+					pendingClaimRelease = nil
+					writeNativeError(c, http.StatusServiceUnavailable, errOwner.Error())
+					return
 				}
-				prepErr := &coreauth.Error{HTTPStatus: status, Message: errPrep.Error()}
-				if status == http.StatusBadGateway {
-					prepErr.Code = coreauth.ErrorCodeTransientTransport
+				if owner != "" {
+					trajectoryOwnerAuthID = owner
+					pendingClaimRelease()
+					pendingClaimRelease = nil
 				}
-				recordNativeIngressFailure(c.Request.Context(), manager, authBeforePrepare, model, opts, 0, prepErr)
-				lastErr = errPrep
-				continue
 			}
-			if prepared != nil {
-				selected = prepared
+			var errSelect error
+			selected, errSelect = s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool, path, pinAssertion, preferredAuthID, trajectoryOwnerAuthID)
+			if errSelect != nil {
+				if pendingClaimRelease != nil {
+					pendingClaimRelease()
+					pendingClaimRelease = nil
+				}
+				if lastResponse != nil {
+					writeNativeIngressAttempt(c, lastResponse)
+					return
+				}
+				if lastErr != nil {
+					status := nativeStatusFromError(lastErr)
+					if status == 0 {
+						status = http.StatusBadGateway
+					}
+					writeNativeError(c, status, lastErr.Error())
+					return
+				}
+				status := http.StatusServiceUnavailable
+				if authErr, ok := errSelect.(*coreauth.Error); ok && authErr.HTTPStatus >= 400 {
+					status = authErr.HTTPStatus
+				}
+				writeNativeError(c, status, errSelect.Error())
+				return
+			}
+			if selected == nil {
+				if pendingClaimRelease != nil {
+					pendingClaimRelease()
+					pendingClaimRelease = nil
+				}
+				break selectionLoop
+			}
+			// Prepare authentication before reserving a new trajectory so a
+			// pre-upstream preparation failure or cancellation does not pin the
+			// trajectory to a candidate that never sent an upstream request.
+			if preparer != nil && preparer.ShouldPrepareRequestAuth(selected) {
+				authBeforePrepare := selected.Clone()
+				prepared, errPrep := manager.PrepareRequestAuth(c.Request.Context(), preparer, selected)
+				if errPrep != nil {
+					if pendingClaimRelease != nil {
+						pendingClaimRelease()
+						pendingClaimRelease = nil
+					}
+					if c.Request.Context().Err() != nil {
+						return
+					}
+					status := nativeStatusFromError(errPrep)
+					if status == 0 {
+						status = http.StatusBadGateway
+					}
+					prepErr := &coreauth.Error{HTTPStatus: status, Message: errPrep.Error()}
+					if status == http.StatusBadGateway {
+						prepErr.Code = coreauth.ErrorCodeTransientTransport
+					}
+					recordNativeIngressFailure(c.Request.Context(), manager, authBeforePrepare, model, opts, 0, prepErr)
+					if strings.TrimSpace(trajectoryID) != "" {
+						writeNativeError(c, status, errPrep.Error())
+						return
+					}
+					tried[selected.ID] = struct{}{}
+					lastErr = errPrep
+					continue selectionLoop
+				}
+				if prepared != nil {
+					if strings.TrimSpace(trajectoryID) != "" && prepared.ID != selected.ID {
+						if pendingClaimRelease != nil {
+							pendingClaimRelease()
+							pendingClaimRelease = nil
+						}
+						writeNativeError(c, http.StatusConflict, nativeIngressTrajectoryUnavailableError(nil).Error())
+						return
+					}
+					selected = prepared
+				}
+			}
+			if strings.TrimSpace(trajectoryID) == "" {
+				break
+			}
+			if c.Request.Context().Err() != nil {
+				if pendingClaimRelease != nil {
+					pendingClaimRelease()
+					pendingClaimRelease = nil
+				}
+				writeNativeError(c, http.StatusGatewayTimeout, "client disconnected")
+				return
+			}
+			owner, errReserve := s.trajectoryStore().reserve(trajectoryID, selected.ID)
+			if pendingClaimRelease != nil {
+				pendingClaimRelease()
+				pendingClaimRelease = nil
+			}
+			if errReserve != nil {
+				writeNativeError(c, http.StatusServiceUnavailable, errReserve.Error())
+				return
+			}
+			trajectoryOwnerAuthID = owner
+			if owner == selected.ID {
+				break
+			}
+			// Another request or process won the first-owner race. Discard
+			// this candidate and select the actual owner before any upstream
+			// contact for this trajectory.
+			tried[selected.ID] = struct{}{}
+			if _, alreadyTried := tried[owner]; alreadyTried {
+				writeNativeError(c, http.StatusConflict, nativeIngressTrajectoryUnavailableError(nil).Error())
+				return
 			}
 		}
+		tried[selected.ID] = struct{}{}
 		s.rememberNativeIngressClientAffinity(clientID, selected.ID)
 
 		alreadyRefreshed := false
@@ -317,9 +428,16 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 					return
 				}
 				lastErr = errAttempt
+				if strings.TrimSpace(trajectoryID) != "" && trajectoryOwnerAuthID != "" {
+					delete(tried, trajectoryOwnerAuthID)
+				}
 				break
 			}
 			if retryAuth != nil {
+				if strings.TrimSpace(trajectoryID) != "" && retryAuth.ID != trajectoryOwnerAuthID {
+					writeNativeError(c, http.StatusConflict, nativeIngressTrajectoryUnavailableError(nil).Error())
+					return
+				}
 				selected = retryAuth
 				s.rememberNativeIngressClientAffinity(clientID, selected.ID)
 				alreadyRefreshed = true
@@ -334,6 +452,9 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 					lastResponse = attemptResp
 				}
 				lastErr = attemptResp.err
+				if strings.TrimSpace(trajectoryID) != "" && trajectoryOwnerAuthID != "" {
+					delete(tried, trajectoryOwnerAuthID)
+				}
 				break
 			}
 			attemptResp.accountID = selected.ID
@@ -341,7 +462,9 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 				attemptResp.profileID = profile.ProfileID
 			}
 			if trajectoryID != "" && attemptResp.status >= http.StatusOK && attemptResp.status < http.StatusMultipleChoices {
-				s.rememberNativeIngressTrajectoryAffinity(trajectoryID, selected.ID)
+				if errTouch := s.trajectoryStore().touch(trajectoryID, selected.ID); errTouch != nil {
+					log.Warnf("antigravity ingress: refresh trajectory ownership error: %v", errTouch)
+				}
 			}
 			if attemptResp.stream != nil {
 				defer func() { _ = attemptResp.stream.Close() }()
@@ -586,45 +709,6 @@ func (s *Server) rememberNativeIngressClientAffinity(clientID, authID string) {
 	store(&s.nativeIngressAffinity.clients, clientID)
 }
 
-// rememberNativeIngressTrajectoryAffinity pins a trajectory to the first
-// credential that accepted it. Later requests carrying the same trajectory must
-// not drift to another account, even if session-affinity bindings are cleared.
-func (s *Server) rememberNativeIngressTrajectoryAffinity(trajectoryID, authID string) {
-	trajectoryID = strings.TrimSpace(trajectoryID)
-	authID = strings.TrimSpace(authID)
-	if s == nil || trajectoryID == "" || authID == "" {
-		return
-	}
-	now := time.Now()
-	s.nativeIngressAffinity.mu.Lock()
-	defer s.nativeIngressAffinity.mu.Unlock()
-	entries := &s.nativeIngressAffinity.trajectories
-	if *entries == nil {
-		*entries = make(map[string]nativeIngressAffinityEntry)
-	}
-	for existingKey, existing := range *entries {
-		if !now.Before(existing.expiresAt) {
-			delete(*entries, existingKey)
-		}
-	}
-	if existing, ok := (*entries)[trajectoryID]; ok {
-		if existing.authID != "" && existing.authID != authID {
-			// First-owner-wins: keep the original credential pin.
-			return
-		}
-		existing.expiresAt = now.Add(nativeIngressTrajectoryAffinityTTL)
-		(*entries)[trajectoryID] = existing
-		return
-	}
-	for len(*entries) >= nativeIngressAffinityMaxEntries {
-		for existingKey := range *entries {
-			delete(*entries, existingKey)
-			break
-		}
-	}
-	(*entries)[trajectoryID] = nativeIngressAffinityEntry{authID: authID, expiresAt: now.Add(nativeIngressTrajectoryAffinityTTL)}
-}
-
 func (s *Server) lookupNativeIngressAffinity(entries map[string]nativeIngressAffinityEntry, key string) string {
 	if len(entries) == 0 {
 		return ""
@@ -642,15 +726,6 @@ func (s *Server) lookupNativeIngressAffinity(entries map[string]nativeIngressAff
 		return ""
 	}
 	return entry.authID
-}
-
-func (s *Server) lookupNativeIngressTrajectoryAuth(trajectoryID string) string {
-	if s == nil || strings.TrimSpace(trajectoryID) == "" {
-		return ""
-	}
-	s.nativeIngressAffinity.mu.Lock()
-	defer s.nativeIngressAffinity.mu.Unlock()
-	return s.lookupNativeIngressAffinity(s.nativeIngressAffinity.trajectories, trajectoryID)
 }
 
 func (s *Server) preferredNativeIngressClientAuth(clientID string, clientBindingBound bool) string {

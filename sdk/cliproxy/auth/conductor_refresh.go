@@ -793,6 +793,19 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	if now.IsZero() {
 		now = time.Now()
 	}
+	preserveVerification := func() {
+		if existing == nil {
+			return
+		}
+		if (existing.Disabled || existing.Status == StatusDisabled) && !updated.Disabled && updated.Status != StatusDisabled {
+			// Re-enabling a credential always requires fresh inference verification.
+			updated.InferenceVerified = false
+			updated.LastInferenceVerifiedAt = time.Time{}
+			return
+		}
+		updated.InferenceVerified = existing.InferenceVerified
+		updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+	}
 	// Switching a credential into a non-refreshable classification (such as explicit
 	// API key) invalidates stale OAuth renewal failure/sign-in state from prior runs.
 	if mode != updateModeRefresh && authDisallowsRefresh(updated) {
@@ -820,8 +833,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			} else {
 				updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 			}
-			updated.InferenceVerified = existing.InferenceVerified
-			updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+			preserveVerification()
 		}
 		return
 	}
@@ -877,8 +889,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 				updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 			}
 			if existing != nil {
-				updated.InferenceVerified = existing.InferenceVerified
-				updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+				preserveVerification()
 			}
 			return
 		}
@@ -918,8 +929,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 		}
 		if existing != nil {
-			updated.InferenceVerified = existing.InferenceVerified
-			updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+			preserveVerification()
 		}
 		updated.RenewalVerified = true
 		updated.LastRenewalVerifiedAt = now
@@ -995,8 +1005,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	} else {
 		updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 	}
-	updated.InferenceVerified = existing.InferenceVerified
-	updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+	preserveVerification()
 	updated.RenewalVerified = existing.RenewalVerified
 	updated.LastRenewalVerifiedAt = existing.LastRenewalVerifiedAt
 }

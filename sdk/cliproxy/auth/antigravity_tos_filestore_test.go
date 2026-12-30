@@ -97,7 +97,7 @@ func TestAntigravityTOSViolationFilestoreReloadPreservesSkipAndClearsOnReenable(
 	store1.SetBaseDir(authDir)
 	m1 := coreauth.NewManager(store1, nil, nil)
 	cfgOn := &internalconfig.Config{}
-	cfgOn.Antigravity.SkipRefreshOnTOSViolation = true
+	cfgOn.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	m1.SetConfigSnapshot(cfgOn)
 	if errLoad := m1.Load(ctx); errLoad != nil {
 		t.Fatalf("m1.Load() error = %v", errLoad)
@@ -259,7 +259,7 @@ func TestAntigravityHTTP500Embedded403TOSPayloadDoesNotDisableOrPersist(t *testi
 			store.SetBaseDir(authDir)
 			manager := coreauth.NewManager(store, nil, nil)
 			cfgOn := &internalconfig.Config{}
-			cfgOn.Antigravity.SkipRefreshOnTOSViolation = true
+			cfgOn.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 			manager.SetConfigSnapshot(cfgOn)
 			if errLoad := manager.Load(ctx); errLoad != nil {
 				t.Fatalf("manager.Load() error = %v", errLoad)

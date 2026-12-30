@@ -64,6 +64,8 @@ type Server struct {
 	nativeIngressGate          nativeIngressConcurrencyGate
 	nativeIngressTelemetryGate nativeIngressConcurrencyGate
 	nativeIngressAffinity      nativeIngressAffinityState
+	nativeIngressTrajectoryMu  sync.Mutex
+	nativeIngressTrajectories  *nativeIngressTrajectoryStore
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex
@@ -187,6 +189,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		pluginHost:                   optionState.pluginHost,
 		exampleAPIKeySafeModeEnabled: optionState.exampleAPIKeySafeMode,
 	}
+	s.nativeIngressTrajectories = newNativeIngressTrajectoryStore(cfg)
 
 	// Resolve the interceptor host once so startup and reload share the same
 	// wiring. A caller-provided host keeps interceptor dispatch and capability

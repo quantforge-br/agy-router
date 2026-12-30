@@ -608,6 +608,13 @@ func (cfg *Config) SanitizeAntigravity() {
 		cfg.Antigravity.RequireInferenceVerification = &enabled
 	}
 	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
+	if cfg.Antigravity.TOSPauseWindow == "" {
+		cfg.Antigravity.TOSPauseWindow = "24h"
+	}
+	if cfg.Antigravity.SkipRefreshOnTOSViolation == nil {
+		enabled := true
+		cfg.Antigravity.SkipRefreshOnTOSViolation = &enabled
+	}
 	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
@@ -616,6 +623,18 @@ func (cfg *Config) SanitizeAntigravity() {
 	} else {
 		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
 	}
+}
+
+// AntigravitySkipRefreshOnTOSViolationEnabled reports the effective
+// skip-refresh policy, defaulting to true when the tri-state option is unset.
+func (cfg *Config) AntigravitySkipRefreshOnTOSViolationEnabled() bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.Antigravity.SkipRefreshOnTOSViolation == nil {
+		return true
+	}
+	return *cfg.Antigravity.SkipRefreshOnTOSViolation
 }
 
 // SanitizeGoogleUltra trims Google AI Ultra OAuth configuration fields.

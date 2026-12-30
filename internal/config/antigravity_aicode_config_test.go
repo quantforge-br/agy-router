@@ -83,9 +83,9 @@ func TestAntigravitySkipRefreshOnTOSViolationV8MappingAndDefault(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "default_false_when_omitted",
+			name: "default_true_when_omitted",
 			raw:  "config-version: 8\noauth:\n  providers:\n    antigravity: {}\n",
-			want: false,
+			want: true,
 		},
 		{
 			name: "explicit_false",
@@ -108,12 +108,15 @@ func TestAntigravitySkipRefreshOnTOSViolationV8MappingAndDefault(t *testing.T) {
 			if errParse != nil {
 				t.Fatalf("ParseConfigBytes() error = %v", errParse)
 			}
-			if cfg.Antigravity.SkipRefreshOnTOSViolation != tc.want {
+			if cfg.Antigravity.SkipRefreshOnTOSViolation == nil || *cfg.Antigravity.SkipRefreshOnTOSViolation != tc.want {
 				t.Fatalf("SkipRefreshOnTOSViolation = %v, want %v", cfg.Antigravity.SkipRefreshOnTOSViolation, tc.want)
 			}
 			cloned := cfg.CloneForRuntime()
-			if cloned.Antigravity.SkipRefreshOnTOSViolation != tc.want {
+			if cloned.Antigravity.SkipRefreshOnTOSViolation == nil || *cloned.Antigravity.SkipRefreshOnTOSViolation != tc.want {
 				t.Fatalf("cloned SkipRefreshOnTOSViolation = %v, want %v", cloned.Antigravity.SkipRefreshOnTOSViolation, tc.want)
+			}
+			if cfg.AntigravitySkipRefreshOnTOSViolationEnabled() != tc.want {
+				t.Fatalf("effective skip-refresh = %v, want %v", cfg.AntigravitySkipRefreshOnTOSViolationEnabled(), tc.want)
 			}
 		})
 	}

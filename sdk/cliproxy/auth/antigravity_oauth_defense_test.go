@@ -47,7 +47,7 @@ func TestAntigravityBulkRefreshRespectsTOSWithoutBlockingExplicitRefresh(t *test
 	m := NewManager(nil, &RoundRobinSelector{}, nil)
 	e := &countingRefreshExecutor{id: "antigravity"}
 	cfg := &internalconfig.Config{}
-	cfg.Antigravity.SkipRefreshOnTOSViolation = true
+	cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	m.SetConfig(cfg)
 	m.RegisterExecutor(e)
 	for _, account := range []*Auth{

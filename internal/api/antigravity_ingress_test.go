@@ -100,6 +100,9 @@ func ingressTestAuth(t *testing.T, id, token, oauthClient string) *coreauth.Auth
 func newIngressTestServer(t *testing.T, cfg *config.Config, manager *coreauth.Manager, upstreamURL string, decorator httptransport.Decorator) *httptest.Server {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	if cfg != nil && strings.TrimSpace(cfg.AuthDir) == "" {
+		cfg.AuthDir = t.TempDir()
+	}
 	engine := gin.New()
 	target, errParse := url.Parse(upstreamURL)
 	if errParse != nil {
@@ -131,6 +134,7 @@ func newIngressTestServer(t *testing.T, cfg *config.Config, manager *coreauth.Ma
 		handlers: handlers.NewBaseAPIHandlers(effectiveSDKConfig(cfg), manager),
 		mgmtV8:   nil,
 	}
+	server.nativeIngressTrajectories = newNativeIngressTrajectoryStore(cfg)
 	engine.NoRoute(server.pluginManagementNoRoute)
 	return httptest.NewServer(engine)
 }

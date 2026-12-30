@@ -20,10 +20,16 @@ func isAntigravityVerificationAuth(auth *Auth) bool {
 }
 
 // RestoreVerificationStateFromMetadata restores the runtime verification
-// fields from persisted credential metadata. It only upgrades false to true so
-// an in-memory verified state is never cleared during registration.
+// fields strictly from persisted credential metadata. Fresh registrations and
+// loads clear any stale runtime verification when the marker is absent or
+// false; runtime-only updates use merge paths instead of calling this helper.
 func RestoreVerificationStateFromMetadata(auth *Auth) {
-	if !isAntigravityVerificationAuth(auth) || len(auth.Metadata) == 0 {
+	if !isAntigravityVerificationAuth(auth) {
+		return
+	}
+	auth.InferenceVerified = false
+	auth.LastInferenceVerifiedAt = time.Time{}
+	if len(auth.Metadata) == 0 {
 		return
 	}
 	enabled, valid := ParseCredentialBool(auth.Metadata[InferenceVerifiedMetadataKey])

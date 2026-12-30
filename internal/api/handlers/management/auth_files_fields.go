@@ -3,6 +3,7 @@ package management
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,6 +26,41 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+var errTOSCredentialReactivationBlocked = errors.New("credential disabled by TOS_VIOLATION")
+
+func authCredentialAuditHash(id string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(id)))
+	return fmt.Sprintf("%x", sum[:4])
+}
+
+func patchTouchesTOSMetadata(req map[string]json.RawMessage) bool {
+	for key := range req {
+		root, _, _ := strings.Cut(strings.TrimSpace(key), ".")
+		if coreauth.IsTOSMetadataKey(root) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTOSProtectedAuth(auth *coreauth.Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if coreauth.HasAntigravityTOSViolation(auth) {
+		return true
+	}
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return false
+	}
+	for key := range auth.Metadata {
+		if coreauth.IsTOSMetadataKey(key) {
+			return true
+		}
+	}
+	return false
+}
+
 // PatchAuthFileStatus toggles the disabled state of an auth file
 func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 	if h.authManager == nil {
@@ -36,6 +72,7 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		Name      string `json:"name"`
 		AuthIndex string `json:"auth_index"`
 		Disabled  *bool  `json:"disabled"`
+		Force     bool   `json:"force,omitempty"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), gin.H{"error": "invalid request body"})
@@ -68,6 +105,13 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
 		return
 	}
+	if !*req.Disabled && coreauth.HasAntigravityTOSViolation(targetAuth) {
+		if !req.Force {
+			c.JSON(http.StatusConflict, gin.H{"error": "credential is disabled by TOS_VIOLATION; supply force=true only after review, and complete POST /v8/management/credentials/verify before serving traffic"})
+			return
+		}
+		log.WithField("credential_hash", authCredentialAuditHash(targetAuth.ID)).Warn("management: operator force re-enabled TOS-violated credential; inference verification will be required")
+	}
 	if coreauth.IsPluginVirtualAuth(targetAuth) {
 		// Allow status changes only when targeting the source auth file name, matching delete semantics.
 		// Expanded virtual project auths still cannot be modified independently.
@@ -75,8 +119,12 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": errPluginVirtualAuth.Error()})
 			return
 		}
-		hookAuths, errPatch := h.patchPluginVirtualSourceStatus(ctx, targetAuth, *req.Disabled)
+		hookAuths, errPatch := h.patchPluginVirtualSourceStatus(ctx, targetAuth, *req.Disabled, req.Force)
 		if errPatch != nil {
+			if errors.Is(errPatch, errTOSCredentialReactivationBlocked) {
+				c.JSON(http.StatusConflict, gin.H{"error": "credential is disabled by TOS_VIOLATION; supply force=true only after review, and complete POST /v8/management/credentials/verify before serving traffic"})
+				return
+			}
 			status := http.StatusInternalServerError
 			if errors.Is(errPatch, errAuthFileNotFound) || os.IsNotExist(errPatch) {
 				status = http.StatusNotFound
@@ -127,10 +175,17 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 	}
 
 	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		if !*req.Disabled && !req.Force && coreauth.HasAntigravityTOSViolation(current) {
+			return errTOSCredentialReactivationBlocked
+		}
 		applyAuthDisabledState(current, *req.Disabled)
 		return nil
 	})
 	if errModify != nil {
+		if errors.Is(errModify, errTOSCredentialReactivationBlocked) {
+			c.JSON(http.StatusConflict, gin.H{"error": "credential is disabled by TOS_VIOLATION; supply force=true only after review, and complete POST /v8/management/credentials/verify before serving traffic"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}
@@ -151,7 +206,7 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 
 // patchPluginVirtualSourceStatus toggles disabled on a plugin multi-auth source file and all
 // runtime auths expanded from it. Virtual project children cannot be toggled independently.
-func (h *Handler) patchPluginVirtualSourceStatus(ctx context.Context, targetAuth *coreauth.Auth, disabled bool) ([]*coreauth.Auth, error) {
+func (h *Handler) patchPluginVirtualSourceStatus(ctx context.Context, targetAuth *coreauth.Auth, disabled bool, force bool) ([]*coreauth.Auth, error) {
 	if h == nil || h.authManager == nil || targetAuth == nil {
 		return nil, fmt.Errorf("core auth manager unavailable")
 	}
@@ -162,14 +217,7 @@ func (h *Handler) patchPluginVirtualSourceStatus(ctx context.Context, targetAuth
 	if sourcePath == "" {
 		return nil, errPluginVirtualAuth
 	}
-	if errWrite := setSourceAuthFileDisabled(sourcePath, disabled); errWrite != nil {
-		if os.IsNotExist(errWrite) {
-			return nil, errAuthFileNotFound
-		}
-		return nil, fmt.Errorf("failed to update source auth file: %w", errWrite)
-	}
-	now := time.Now()
-	hookAuths := make([]*coreauth.Auth, 0)
+	relatedAuths := make([]*coreauth.Auth, 0)
 	for _, auth := range h.authManager.List() {
 		if auth == nil {
 			continue
@@ -178,12 +226,57 @@ func (h *Handler) patchPluginVirtualSourceStatus(ctx context.Context, targetAuth
 			!sameAuthFilePath(authAttribute(auth, coreauth.AttributeVirtualSource), sourcePath) {
 			continue
 		}
+		relatedAuths = append(relatedAuths, auth)
+	}
+	if !disabled && !force {
+		for _, auth := range relatedAuths {
+			if coreauth.HasAntigravityTOSViolation(auth) {
+				return nil, errTOSCredentialReactivationBlocked
+			}
+		}
+	}
+	previousDisabled, errPrevious := sourceAuthFileDisabled(sourcePath)
+	if errPrevious != nil {
+		if os.IsNotExist(errPrevious) {
+			return nil, errAuthFileNotFound
+		}
+		return nil, fmt.Errorf("read source auth file state: %w", errPrevious)
+	}
+	if !disabled && force {
+		for _, auth := range relatedAuths {
+			if coreauth.HasAntigravityTOSViolation(auth) {
+				log.WithField("credential_hash", authCredentialAuditHash(auth.ID)).Warn("management: operator force re-enabled TOS-violated plugin virtual credential; inference verification will be required")
+				break
+			}
+		}
+	}
+	if errWrite := setSourceAuthFileDisabled(sourcePath, disabled); errWrite != nil {
+		if os.IsNotExist(errWrite) {
+			return nil, errAuthFileNotFound
+		}
+		return nil, fmt.Errorf("failed to update source auth file: %w", errWrite)
+	}
+	now := time.Now()
+	hookAuths := make([]*coreauth.Auth, 0)
+	for _, auth := range relatedAuths {
 		updated, committed, errUpdate := h.authManager.Modify(ctx, auth.ID, auth.RegistrationEpoch, func(current *coreauth.Auth) error {
+			if !disabled && !force && coreauth.HasAntigravityTOSViolation(current) {
+				return errTOSCredentialReactivationBlocked
+			}
 			applyAuthDisabledState(current, disabled)
 			current.UpdatedAt = now
 			return nil
 		})
 		if errUpdate != nil {
+			if errRestore := setSourceAuthFileDisabled(sourcePath, previousDisabled); errRestore != nil {
+				log.Errorf("management: failed to restore plugin source auth file %s after status error: %v", filepath.Base(sourcePath), errRestore)
+			}
+			for _, changed := range hookAuths {
+				_, _, _ = h.authManager.Modify(ctx, changed.ID, changed.RegistrationEpoch, func(current *coreauth.Auth) error {
+					applyAuthDisabledState(current, previousDisabled)
+					return nil
+				})
+			}
 			return nil, fmt.Errorf("failed to update auth %s: %w", auth.ID, errUpdate)
 		}
 		if !committed || updated == nil {
@@ -192,6 +285,37 @@ func (h *Handler) patchPluginVirtualSourceStatus(ctx context.Context, targetAuth
 		hookAuths = append(hookAuths, updated)
 	}
 	return hookAuths, nil
+}
+
+func sourceAuthFileDisabled(path string) (bool, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false, fmt.Errorf("source auth path is empty")
+	}
+	targetPath := path
+	info, errLstat := os.Lstat(path)
+	if errLstat != nil {
+		return false, errLstat
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolvedPath, errResolve := filepath.EvalSymlinks(path)
+		if errResolve != nil {
+			return false, errResolve
+		}
+		targetPath = resolvedPath
+	}
+	data, errRead := os.ReadFile(targetPath)
+	if errRead != nil {
+		return false, errRead
+	}
+	metadata := make(map[string]any)
+	if len(bytes.TrimSpace(data)) > 0 {
+		if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
+			return false, fmt.Errorf("invalid auth file: %w", errUnmarshal)
+		}
+	}
+	disabled, _ := coreauth.ParseCredentialBool(metadata["disabled"])
+	return disabled, nil
 }
 
 func (h *Handler) invokePostAuthPersistHooks(ctx context.Context, auths []*coreauth.Auth) error {
@@ -241,6 +365,10 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
 	metadata["disabled"] = disabled
+	if !disabled {
+		delete(metadata, coreauth.InferenceVerifiedMetadataKey)
+		delete(metadata, coreauth.LastInferenceVerifiedAtMetadataKey)
+	}
 	raw, errMarshal := json.Marshal(metadata)
 	if errMarshal != nil {
 		return fmt.Errorf("marshal auth file: %w", errMarshal)
@@ -289,6 +417,16 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 	delete(req, "name")
+	force := false
+	if rawForce, hasForce := req["force"]; hasForce {
+		var parsedForce bool
+		if errUnmarshal := json.Unmarshal(rawForce, &parsedForce); errUnmarshal != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "force must be a boolean"})
+			return
+		}
+		force = parsedForce
+		delete(req, "force")
+	}
 	patch, errPatch := sdkAuth.ParseCredentialFieldPatch(req)
 	if errPatch != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
@@ -320,13 +458,39 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": errPluginVirtualAuth.Error()})
 		return
 	}
+	disabledValue, touchesDisabled := patch.DisabledValue()
+	if touchesDisabled && !disabledValue && coreauth.HasAntigravityTOSViolation(targetAuth) {
+		if !force {
+			c.JSON(http.StatusConflict, gin.H{"error": "credential is disabled by TOS_VIOLATION; supply force=true only after review, and complete POST /v8/management/credentials/verify before serving traffic"})
+			return
+		}
+		log.WithField("credential_hash", authCredentialAuditHash(targetAuth.ID)).Warn("management: operator force re-enabled TOS-violated credential via fields patch; inference verification will be required")
+	}
+	touchesTOS := patchTouchesTOSMetadata(req)
+	if touchesTOS && !force && isTOSProtectedAuth(targetAuth) {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOS suspension metadata is protected; supply force=true only after review to modify disabled_reason/tos_violation/appeal fields"})
+		return
+	}
+	if touchesTOS && force && isTOSProtectedAuth(targetAuth) {
+		log.WithField("credential_hash", authCredentialAuditHash(targetAuth.ID)).Warn("management: operator force modified TOS suspension metadata via fields patch")
+	}
 
 	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		if touchesDisabled && !disabledValue && !force && coreauth.HasAntigravityTOSViolation(current) {
+			return errTOSCredentialReactivationBlocked
+		}
+		if touchesTOS && !force && isTOSProtectedAuth(current) {
+			return errTOSCredentialReactivationBlocked
+		}
 		patch.Apply(current)
 		current.UpdatedAt = time.Now()
 		return nil
 	})
 	if errModify != nil {
+		if errors.Is(errModify, errTOSCredentialReactivationBlocked) {
+			c.JSON(http.StatusConflict, gin.H{"error": "credential is disabled by TOS_VIOLATION; supply force=true only after review, and complete POST /v8/management/credentials/verify before serving traffic"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}

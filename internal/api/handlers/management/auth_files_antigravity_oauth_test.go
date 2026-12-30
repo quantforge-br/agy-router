@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -757,7 +758,41 @@ func TestAntigravityV8TargetedRecoveryThenUntargetedRelogin(t *testing.T) {
 
 	authDir := t.TempDir()
 	filePath := filepath.Join(authDir, fileName)
-	initialRaw := `{"type":"antigravity","email":"` + email + `","access_token":"expired-access","refresh_token":"old-refresh","proxy_url":"http://127.0.0.1:8888","priority":4,"paid_tier":"g1-pro-tier"}`
+	seedTime := time.Now().Add(-24 * time.Hour).UTC()
+	seedProfile, errProfile := antigravity.NewClientProfile(fileName, email, true, seedTime)
+	if errProfile != nil {
+		t.Fatalf("seed client profile: %v", errProfile)
+	}
+	seedProfile, errProfile = seedProfile.WithRelease(antigravity.PreviousApprovedCLIVersion, seedTime)
+	if errProfile != nil {
+		t.Fatalf("seed client profile old release: %v", errProfile)
+	}
+	seedProfileRaw, errMarshalProfile := json.Marshal(seedProfile)
+	if errMarshalProfile != nil {
+		t.Fatalf("marshal seed profile: %v", errMarshalProfile)
+	}
+	var seedProfileMap map[string]any
+	if errUnmarshalProfile := json.Unmarshal(seedProfileRaw, &seedProfileMap); errUnmarshalProfile != nil {
+		t.Fatalf("unmarshal seed profile: %v", errUnmarshalProfile)
+	}
+	initialDoc := map[string]any{
+		"type":            "antigravity",
+		"email":           email,
+		"access_token":    "expired-access",
+		"refresh_token":   "old-refresh",
+		"proxy_url":       "http://127.0.0.1:8888",
+		"priority":        4,
+		"paid_tier":       "g1-pro-tier",
+		"disabled":        true,
+		"disabled_reason": "TOS_VIOLATION",
+		"tos_violation":   true,
+		"client_profile":  seedProfileMap,
+	}
+	initialRawBytes, errMarshalInitial := json.Marshal(initialDoc)
+	if errMarshalInitial != nil {
+		t.Fatalf("marshal initial auth file: %v", errMarshalInitial)
+	}
+	initialRaw := string(initialRawBytes)
 	if errWrite := os.WriteFile(filePath, []byte(initialRaw), 0o600); errWrite != nil {
 		t.Fatalf("write legacy file: %v", errWrite)
 	}
@@ -783,13 +818,15 @@ func TestAntigravityV8TargetedRecoveryThenUntargetedRelogin(t *testing.T) {
 		FileName: fileName,
 		Provider: "antigravity",
 		Metadata: map[string]any{
-			"type":          "antigravity",
-			"email":         email,
-			"access_token":  "expired-access",
-			"refresh_token": "old-refresh",
-			"proxy_url":     "http://127.0.0.1:8888",
-			"priority":      float64(4),
-			"paid_tier":     "g1-pro-tier",
+			"type":           "antigravity",
+			"email":          email,
+			"access_token":   "expired-access",
+			"refresh_token":  "old-refresh",
+			"proxy_url":      "http://127.0.0.1:8888",
+			"priority":       float64(4),
+			"paid_tier":      "g1-pro-tier",
+			"disabled":       true,
+			"client_profile": seedProfileMap,
 		},
 		Attributes: map[string]string{
 			coreauth.AttributePath: filePath,
@@ -835,6 +872,37 @@ func TestAntigravityV8TargetedRecoveryThenUntargetedRelogin(t *testing.T) {
 	if _, hasPaidTier := recovered["paid_tier"]; hasPaidTier {
 		t.Fatalf("expected stale paid_tier to be cleared on targeted recovery, got %v", recovered["paid_tier"])
 	}
+	recoveredProfile, okRecoveredProfile := antigravity.ProfileForMetadata(recovered)
+	if !okRecoveredProfile {
+		t.Fatalf("targeted recovery lost client_profile: %#v", recovered["client_profile"])
+	}
+	assertStableProfile := func(stage string, got antigravity.ClientProfile) {
+		t.Helper()
+		if got.ProfileID != seedProfile.ProfileID ||
+			got.InstallationID != seedProfile.InstallationID ||
+			got.InstallationUUID != seedProfile.InstallationUUID ||
+			got.MachineID != seedProfile.MachineID ||
+			got.GeneratedAt != seedProfile.GeneratedAt {
+			t.Fatalf("%s changed stable profile identity: got %+v, seed %+v", stage, got, seedProfile)
+		}
+	}
+	assertStableProfile("targeted recovery", recoveredProfile)
+	if recoveredProfile.UpdatedAt == seedProfile.UpdatedAt {
+		t.Fatalf("targeted recovery did not refresh profile updated_at: %q", recoveredProfile.UpdatedAt)
+	}
+	assertFreshRelease := func(stage string, got antigravity.ClientProfile) {
+		t.Helper()
+		if got.CLIVersion != antigravity.ApprovedCLIVersion ||
+			got.CL != antigravity.ApprovedCLIChangelist ||
+			got.PinnedReleaseSHA256 != antigravity.ApprovedReleaseSHA256 ||
+			got.OAuthClient != antigravity.OAuthClientConsumer {
+			t.Fatalf("%s did not refresh release/OAuth profile fields: got %+v", stage, got)
+		}
+	}
+	assertFreshRelease("targeted recovery", recoveredProfile)
+	if recovered["disabled"] != true || recovered["disabled_reason"] != "TOS_VIOLATION" || recovered["tos_violation"] != true {
+		t.Fatalf("targeted recovery did not preserve disabled/TOS metadata: %#v", recovered)
+	}
 
 	// 2. Subsequent untargeted re-login succeeds in place using the newly persisted binding.
 	reloginStatus := runAntigravityV8UntargetedLogin(t, router, authDir, "second-code")
@@ -851,6 +919,15 @@ func TestAntigravityV8TargetedRecoveryThenUntargetedRelogin(t *testing.T) {
 	}
 	if final["access_token"] != "ag-access-second-code" || final["proxy_url"] != "http://127.0.0.1:8888" || final["priority"] != float64(4) {
 		t.Fatalf("subsequent untargeted relogin lost fields or token: %#v", final)
+	}
+	finalProfile, okFinalProfile := antigravity.ProfileForMetadata(final)
+	if !okFinalProfile {
+		t.Fatalf("untargeted re-login lost client_profile: %#v", final["client_profile"])
+	}
+	assertStableProfile("untargeted re-login", finalProfile)
+	assertFreshRelease("untargeted re-login", finalProfile)
+	if final["disabled"] != true || final["disabled_reason"] != "TOS_VIOLATION" || final["tos_violation"] != true {
+		t.Fatalf("untargeted re-login did not preserve disabled/TOS metadata: %#v", final)
 	}
 }
 

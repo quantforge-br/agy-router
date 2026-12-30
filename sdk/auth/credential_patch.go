@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
@@ -19,6 +20,26 @@ type CredentialFieldPatch struct {
 	fields   map[string]any
 	roots    map[string]struct{}
 	excluded []string
+}
+
+// DisabledValue reports whether the patch touches the disabled flag and its
+// requested boolean value.
+func (p *CredentialFieldPatch) DisabledValue() (bool, bool) {
+	if p == nil {
+		return false, false
+	}
+	if _, touched := p.roots["disabled"]; !touched {
+		return false, false
+	}
+	value, ok := p.fields["disabled"]
+	if !ok {
+		return false, true
+	}
+	disabled, valid := coreauth.ParseCredentialBool(value)
+	if !valid {
+		return false, true
+	}
+	return disabled, true
 }
 
 // parseCredentialWeight accepts only JSON integers, including on direct uploads.
@@ -363,13 +384,14 @@ func SetCredentialDisabled(auth *coreauth.Auth, disabled bool) {
 		return
 	}
 	wasDisabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
+	wasTOS := coreauth.HasAntigravityTOSViolation(auth)
 	auth.Disabled = disabled
 	if disabled {
 		auth.Status = coreauth.StatusDisabled
 		if strings.TrimSpace(auth.StatusMessage) == "" {
 			auth.StatusMessage = "disabled via management API"
 		}
-	} else if wasDisabled {
+	} else if wasDisabled || wasTOS {
 		auth.Status = coreauth.StatusActive
 		auth.StatusMessage = ""
 		auth.Unavailable = false
@@ -381,6 +403,17 @@ func SetCredentialDisabled(auth *coreauth.Auth, disabled bool) {
 		auth.Metadata = make(map[string]any)
 	}
 	auth.Metadata["disabled"] = disabled
+	if !disabled && (wasDisabled || wasTOS) {
+		// A re-enabled credential must complete fresh inference verification
+		// before it can be selected again.
+		auth.InferenceVerified = false
+		auth.LastInferenceVerifiedAt = time.Time{}
+		delete(auth.Metadata, coreauth.InferenceVerifiedMetadataKey)
+		delete(auth.Metadata, coreauth.LastInferenceVerifiedAtMetadataKey)
+		if wasTOS {
+			coreauth.ClearAntigravityTOSViolationMetadata(auth)
+		}
+	}
 }
 
 func syncAuthFilePriorityAttribute(auth *coreauth.Auth) {

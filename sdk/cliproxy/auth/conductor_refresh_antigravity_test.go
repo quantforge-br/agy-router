@@ -142,7 +142,7 @@ func TestManagerBackgroundRefresh_PreservesTyped403TOSAndValidationMetadata(t *t
 			t.Run(name, func(t *testing.T) {
 				manager := NewManager(nil, nil, nil)
 				cfg := &internalconfig.Config{}
-				cfg.Antigravity.SkipRefreshOnTOSViolation = skipOnTOS
+				cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(skipOnTOS)
 				manager.SetConfigSnapshot(cfg)
 				manager.RegisterExecutor(&antigravityRefreshErrorStubExecutor{
 					refreshErr: typedAntigravityRefreshErr{
@@ -320,7 +320,7 @@ func TestManagerForceRefreshTerminalUnauthorized_TOSViolationRespectsSkipRefresh
 		t.Run(name, func(t *testing.T) {
 			manager := NewManager(nil, nil, nil)
 			cfg := &internalconfig.Config{}
-			cfg.Antigravity.SkipRefreshOnTOSViolation = skipOnTOS
+			cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(skipOnTOS)
 			manager.SetConfigSnapshot(cfg)
 			manager.RegisterExecutor(&antigravityRefreshErrorStubExecutor{
 				refreshErr: typedAntigravityRefreshErr{

@@ -213,6 +213,9 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if errPause := antigravityTOSPauseGuard(e.cfg, auth); errPause != nil {
+		return resp, errPause
+	}
 	if helps.IsOpenAIImageRequest(opts) {
 		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
 	}
@@ -225,9 +228,6 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 		return e.executeCompaction(ctx, auth, req, opts)
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if antigravityInTOSPause(e.cfg, auth) {
-		return resp, newAntigravityTOSPauseStatusErr()
-	}
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := helps.IsAntigravityAnthropicModel(baseModel)
@@ -969,8 +969,8 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if antigravityInTOSPause(e.cfg, auth) {
-		return resp, newAntigravityTOSPauseStatusErr()
+	if errPause := antigravityTOSPauseGuard(e.cfg, auth); errPause != nil {
+		return resp, errPause
 	}
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)

@@ -61,8 +61,10 @@ func newTestAntigravityAuthForTOSSkip(id string, now time.Time) *Auth {
 func TestAntigravitySkipRefreshOnTOSViolationDefaultPreservesSelfHealing(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
-	// Default config leaves SkipRefreshOnTOSViolation == false.
-	manager.SetConfigSnapshot(&internalconfig.Config{})
+	// Explicit opt-out preserves the legacy self-healing refresh behavior.
+	cfgOff := &internalconfig.Config{}
+	cfgOff.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(false)
+	manager.SetConfigSnapshot(cfgOff)
 
 	execStub := &tosRefreshStubExecutor{}
 	manager.RegisterExecutor(execStub)
@@ -92,11 +94,35 @@ func TestAntigravitySkipRefreshOnTOSViolationDefaultPreservesSelfHealing(t *test
 	}
 }
 
+func TestAntigravitySkipRefreshOnTOSViolationDefaultsToSkip(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfigSnapshot(&internalconfig.Config{})
+
+	execStub := &tosRefreshStubExecutor{}
+	manager.RegisterExecutor(execStub)
+
+	tosAuth := newTestAntigravityAuthForTOSSkip("ag-tos-default-skip", now)
+	tosAuth.Disabled = true
+	tosAuth.Status = StatusDisabled
+	tosAuth.StatusMessage = "tos_violation"
+	tosAuth.LastError = &Error{HTTPStatus: http.StatusForbidden, Code: "tos_violation", Message: "TOS_VIOLATION"}
+	if _, errReg := manager.Register(context.Background(), tosAuth); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	if _, ok := manager.nextRefreshCheckAt(now, tosAuth, 15*time.Minute); ok {
+		t.Fatal("default config must skip scheduling TOS-disabled Antigravity auth")
+	}
+	if manager.shouldRefresh(tosAuth, now) {
+		t.Fatal("default config shouldRefresh() = true, want false for TOS-suspended credential")
+	}
+}
+
 func TestAntigravitySkipRefreshOnTOSViolationOptInSkipsOnlyTOSCredentials(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
 	cfg := &internalconfig.Config{}
-	cfg.Antigravity.SkipRefreshOnTOSViolation = true
+	cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	manager.SetConfigSnapshot(cfg)
 
 	execStub := &tosRefreshStubExecutor{}
@@ -185,7 +211,9 @@ func TestAntigravitySkipRefreshOnTOSViolationOptInSkipsOnlyTOSCredentials(t *tes
 func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
-	manager.SetConfigSnapshot(&internalconfig.Config{})
+	cfgOff := &internalconfig.Config{}
+	cfgOff.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(false)
+	manager.SetConfigSnapshot(cfgOff)
 
 	tosAuth := newTestAntigravityAuthForTOSSkip("ag-hot-reload", now)
 	tosAuth.Disabled = true
@@ -213,7 +241,7 @@ func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing
 
 	// Flip to true via SetConfigSnapshot -> dirty entry queued, applyDirty unschedules it.
 	cfgOn := &internalconfig.Config{}
-	cfgOn.Antigravity.SkipRefreshOnTOSViolation = true
+	cfgOn.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	manager.SetConfigSnapshot(cfgOn)
 	loop.applyDirty(now)
 	loop.mu.Lock()
@@ -224,7 +252,7 @@ func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing
 	}
 
 	// Flip back to false -> applyDirty re-schedules it.
-	manager.SetConfigSnapshot(&internalconfig.Config{})
+	manager.SetConfigSnapshot(cfgOff)
 	loop.applyDirty(now)
 	loop.mu.Lock()
 	_, scheduledWhenDisabled := loop.index[tosAuth.ID]
@@ -238,7 +266,7 @@ func TestAntigravitySkipRefreshOnTOSViolationMarkResultUnschedulesImmediately(t 
 	now := time.Now().UTC()
 	manager := NewManager(nil, nil, nil)
 	cfgOn := &internalconfig.Config{}
-	cfgOn.Antigravity.SkipRefreshOnTOSViolation = true
+	cfgOn.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	manager.SetConfigSnapshot(cfgOn)
 
 	auth := newTestAntigravityAuthForTOSSkip("ag-mark-result-tos", now)
@@ -426,7 +454,7 @@ func TestAntigravityTOSClassificationRejectsHTTP500SubstringAndAcceptsStructured
 
 	manager := NewManager(nil, nil, nil)
 	cfg := &internalconfig.Config{}
-	cfg.Antigravity.SkipRefreshOnTOSViolation = true
+	cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	manager.SetConfigSnapshot(cfg)
 
 	for _, tc := range cases {
@@ -491,7 +519,7 @@ func TestAntigravitySkipRefreshOnTOSViolationScopesOnlyBackgroundRefresh(t *test
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
 	cfg := &internalconfig.Config{}
-	cfg.Antigravity.SkipRefreshOnTOSViolation = true
+	cfg.Antigravity.SkipRefreshOnTOSViolation = internalconfig.BoolPtr(true)
 	manager.SetConfigSnapshot(cfg)
 
 	execStub := &tosRefreshStubExecutor{}

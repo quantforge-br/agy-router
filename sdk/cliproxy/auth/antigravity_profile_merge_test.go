@@ -91,3 +91,33 @@ func TestMergeExistingAuthMetadataPreservesAntigravityClientProfileIdentity(t *t
 		t.Fatal("merge copied token payload key refresh_token from existing metadata")
 	}
 }
+
+func TestMergeExistingAuthMetadataPreservesClientProfileWhenFreshProfileMalformed(t *testing.T) {
+	existingProfile, errExisting := antigravity.NewClientProfile("antigravity-malformed.json", "malformed@example.com", false, time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC))
+	if errExisting != nil {
+		t.Fatalf("NewClientProfile(existing) error = %v", errExisting)
+	}
+	target := &Auth{
+		ID:       "antigravity-malformed.json",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"email":          "malformed@example.com",
+			"client_profile": "not-a-profile",
+		},
+	}
+	existingMap := map[string]any{
+		"client_profile": antigravityProfileMapForTest(t, existingProfile),
+	}
+	MergeExistingAuthMetadata(target, existingMap)
+	merged, okProfile := antigravity.ProfileForMetadata(target.Metadata)
+	if !okProfile {
+		t.Fatalf("malformed fresh profile was not replaced by existing profile: %#v", target.Metadata["client_profile"])
+	}
+	if merged.ProfileID != existingProfile.ProfileID ||
+		merged.InstallationID != existingProfile.InstallationID ||
+		merged.InstallationUUID != existingProfile.InstallationUUID ||
+		merged.MachineID != existingProfile.MachineID ||
+		merged.GeneratedAt != existingProfile.GeneratedAt {
+		t.Fatalf("installation identity changed: got %+v, want %+v", merged, existingProfile)
+	}
+}

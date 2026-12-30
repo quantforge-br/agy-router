@@ -23,6 +23,9 @@ import (
 
 // ExecuteStream performs a streaming request to the Antigravity API.
 func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if errPause := antigravityTOSPauseGuard(e.cfg, auth); errPause != nil {
+		return nil, errPause
+	}
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
@@ -39,9 +42,6 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
-	if antigravityInTOSPause(e.cfg, auth) {
-		return nil, newAntigravityTOSPauseStatusErr()
-	}
 	ctx = context.WithValue(ctx, "alt", "")
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)

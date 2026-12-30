@@ -384,7 +384,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
+	httpReq.Header.Set("User-Agent", resolveUserAgentForContext(ctx, auth, e.cfg))
 	if auth != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") && !cliproxyauth.IsAntigravityAICodeHost(fullURL) {
 		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
 	}
@@ -408,6 +408,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	applyNativeIngressUserAgent(ctx, auth, httpReq)
 	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -1865,9 +1866,22 @@ func resolveHost(base string) string {
 }
 
 func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+	return resolveUserAgentForContext(context.Background(), auth, cfgs...)
+}
+
+func resolveUserAgentForContext(ctx context.Context, auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 	platform := ""
 	if len(cfgs) > 0 && cfgs[0] != nil {
 		platform = cfgs[0].Antigravity.UserAgentPlatform
+	}
+	if isAntigravityNativeIngressContext(ctx) {
+		if auth != nil {
+			if profileUA, okProfile := antigravity.ClientProfileUserAgent(auth.Metadata); okProfile {
+				return misc.AntigravityRequestUserAgent(profileUA)
+			}
+		}
+		// Never fall back to a credential or platform override on native ingress.
+		return misc.AntigravityRequestUserAgent("")
 	}
 	if ua := cliproxyauth.AntigravityUserAgentOverride(auth, platform); ua != "" {
 		return misc.AntigravityRequestUserAgent(ua)
@@ -1877,6 +1891,10 @@ func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 
 func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
+}
+
+func resolveLoadCodeAssistUserAgentForContext(ctx context.Context, auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgentForContext(ctx, auth, cfgs...))
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {

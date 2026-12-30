@@ -2098,7 +2098,7 @@ func evictAntigravityAICodeTokenIfMatch(credKey, failedToken string) {
 }
 
 func skipAntigravityAICodeProbeForTOS(auth *coreauth.Auth, cfg *config.Config) bool {
-	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation && coreauth.HasAntigravityTOSViolation(auth)
+	return cfg != nil && cfg.AntigravitySkipRefreshOnTOSViolationEnabled() && coreauth.HasAntigravityTOSViolation(auth)
 }
 
 func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func(), error) {
