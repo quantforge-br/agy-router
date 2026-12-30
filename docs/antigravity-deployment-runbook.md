@@ -41,25 +41,44 @@ Applied in the Dokploy `APP_CONFIG_B64` on 2026-12-30 12:52 -03:00 (deployment
 hashes absent, the TTL and the safety flags; the startup warnings for
 `ingress.pool` and short `session-affinity-ttl` no longer appear.
 
-## CLI 1.6.6 profile migration state
+## CLI 1.6.6 runtime state (updated 2026-12-30 13:18 -03:00)
 
-The router approves `linux/amd64` 1.6.6 as the default profile tuple (plus
+The router approves `linux/amd64` 1.6.6 as the current profile tuple (plus
 `darwin/arm64` and `windows/amd64` 1.6.6); 1.6.5, 1.6.4 and 1.6.3 stay approved
-for existing accounts and rollback. The source shim pin
-(`agy-shim/config/agy-pin.json`) names 1.6.6. Production runtime is still 1.6.5:
-`~/.local/bin/agy` and the installed shim/user pin
-(`~/.config/agy-shim/agy-pin.json`) remain 1.6.5, and all 23 stored profiles are
-`linux/amd64` 1.6.5. Because pin assertion headers require the selected account
-profile to match the shim pin, update the runtime pin and migrate account
-profiles together:
+for rollback. The update was performed while the TOS pool pause remained active;
+no inference request or account verification was sent.
 
-1. after the TOS pause, migrate selected accounts with
-   `POST /v8/management/credentials/migrate-profiles` (installation IDs
-   preserved; see `antigravity-profile-diversity.md`), verifying each account;
-2. install and pin the official 1.6.6 `linux/amd64` binary
-   (sha256 `3684c5b1a287ba1e859959dfc8b3e5a395464a5f9e90e18ebcae9c130d75a770`)
-   and update the user pin;
-3. run `agy-shim doctor --probe-ingress` before serving traffic.
+- Installed the official 1.6.6 `linux/amd64` binary at
+  `~/.local/bin/agy-1.6.6` and switched `~/.local/bin/agy` to it
+  (sha256 `3684c5b1a287ba1e859959dfc8b3e5a395464a5f9e90e18ebcae9c130d75a770`,
+  378,069,992 bytes). `~/.local/bin/agy-1.6.5` is kept for rollback.
+- Updated `~/.config/agy-shim/agy-pin.json` to the 1.6.6 manifest (mode `0600`)
+  and `~/.config/agy-shim/config.json` `agy_bin` to
+  `~/.local/bin/agy-1.6.6`; reinstalled `agy-shim` from source master `2b2f279`.
+  Backups: `agy-pin.prev.json`/`agy-pin-1.6.5.json` (1.6.5),
+  `agy-pin-1.6.4.json` (1.6.4), `config.prev.json`/`config-1.6.5.json` and
+  `config-1.6.4.json`.
+- Migrated all 23 stored profiles to `linux/amd64` 1.6.6 with
+  `POST /v8/management/credentials/migrate-profiles` (23 updated, 0 failed).
+  `profile_id`, `installation_id`, `installation_uuid`, `machine_id`,
+  `generated_at`, `oauth_client`, `disabled` and `inference_verified` were
+  unchanged; the 20-entry ingress pool is unchanged and `profile_missing` is 0.
+- Offline validation: `agy-shim doctor --offline` reports hash/version/pin match
+  (exit 0); a tampered binary copy is rejected with exit 3 before execution;
+  `agy-shim doctor --probe-ingress` succeeds (OPTIONS only, no inference);
+  router `/healthz` is 200 and the TOS pause file is unchanged.
+
+Remaining operational gate: the persisted TOS pause expires at
+`2026-12-30 22:10:43 -03:00`. Do not send inference before then. After expiry,
+verify enabled credentials individually with
+`POST /v8/management/credentials/verify` (2 of 20 are currently
+`inference_verified`; stop on any 403/TOS), then run the approved 3-account live
+canary per `docs/agy-shim/05-test-plan.md` and restore the original enabled set.
+
+Rollback: restore `agy-pin.prev.json` and `config.prev.json` (or the 1.6.5
+versions), switch `~/.local/bin/agy` back to `agy-1.6.5`, and migrate the
+profiles back to `{"cli_version":"1.6.5","os_type":"linux","arch":"amd64"}`
+(installation identity is preserved in both directions).
 
 ## Ingress pool policy (P0.3)
 
