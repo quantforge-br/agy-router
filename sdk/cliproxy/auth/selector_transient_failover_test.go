@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -24,7 +25,7 @@ func TestSessionAffinityRepeatsTransientAntigravityFailover(t *testing.T) {
 			bound := &Auth{ID: "ag-a", Provider: "antigravity", Status: StatusActive}
 			other := &Auth{ID: "ag-b", Provider: "antigravity", Status: StatusActive}
 			turn := 0
-			pick := func() (string, bool) {
+			pick := func() (string, bool, error) {
 				t.Helper()
 				turn++
 				opts := cliproxyexecutor.Options{
@@ -40,7 +41,7 @@ func TestSessionAffinityRepeatsTransientAntigravityFailover(t *testing.T) {
 				}
 				picked, errPick := selector.Pick(context.Background(), "antigravity", "model", opts, []*Auth{bound, other})
 				if errPick != nil {
-					t.Fatalf("Pick() %d error = %v", turn, errPick)
+					return "", false, errPick
 				}
 				selector.OnResult(Result{
 					AuthID:   picked.ID,
@@ -49,25 +50,27 @@ func TestSessionAffinityRepeatsTransientAntigravityFailover(t *testing.T) {
 					Success:  true,
 					Options:  opts,
 				})
-				return picked.ID, isCrossAccountFailoverMetadata(opts.Metadata)
+				return picked.ID, isCrossAccountFailoverMetadata(opts.Metadata), nil
 			}
 
-			if got, xa := pick(); got != bound.ID || xa {
-				t.Fatalf("cold Pick() = %q (cross-account %v), want %q without the flag", got, xa, bound.ID)
+			if got, xa, errPick := pick(); errPick != nil || got != bound.ID || xa {
+				t.Fatalf("cold Pick() = %q (cross-account %v, err=%v), want %q without the flag", got, xa, errPick, bound.ID)
 			}
 
 			bound.Unavailable = true
 			bound.NextRetryAfter = time.Now().Add(time.Hour)
 			for i := 0; i < 2; i++ {
-				if got, xa := pick(); got != other.ID || !xa {
-					t.Fatalf("Pick() %d during transient outage = %q (cross-account %v), want flagged failover to %q", i, got, xa, other.ID)
+				got, xa, errPick := pick()
+				var authErr *Error
+				if got != "" || xa || !errors.As(errPick, &authErr) || authErr.Code != "session_auth_retry" {
+					t.Fatalf("Pick() %d during transient outage = (%q, cross-account %v, err=%v), want session_auth_retry refusal", i, got, xa, errPick)
 				}
 			}
 
 			bound.Unavailable = false
 			bound.NextRetryAfter = time.Time{}
-			if got, xa := pick(); got != bound.ID || xa {
-				t.Fatalf("Pick() after outage = %q (cross-account %v), want %q without the flag", got, xa, bound.ID)
+			if got, xa, errPick := pick(); errPick != nil || got != bound.ID || xa {
+				t.Fatalf("Pick() after outage = %q (cross-account %v, err=%v), want %q without the flag", got, xa, errPick, bound.ID)
 			}
 		})
 	}
@@ -248,8 +251,9 @@ func TestSessionAffinityTransientFailoverIgnoresAffinityOnlyAliasTouch(t *testin
 		nil,
 	)
 
-	// Mark ag-a transiently unavailable. Two consecutive requests for H must both fail over to ag-b
-	// without touching C causing OnResult to taint H's preserved binding on ag-a.
+	// Mark ag-a transiently unavailable. Two consecutive requests for H must refuse
+	// cross-account failover and keep H's preserved binding on ag-a; the unrelated
+	// foreign alias C must not alter that behavior.
 	bound.Unavailable = true
 	bound.NextRetryAfter = time.Now().Add(time.Hour)
 	for i := 0; i < 2; i++ {
@@ -259,13 +263,10 @@ func TestSessionAffinityTransientFailoverIgnoresAffinityOnlyAliasTouch(t *testin
 			Metadata:        map[string]any{},
 		}
 		picked, errPick := selector.Pick(context.Background(), "antigravity", "model", optsH, []*Auth{bound, other})
-		if errPick != nil || picked == nil || picked.ID != other.ID {
-			t.Fatalf("H transient Pick() %d = (%v, %v), want %q", i, picked, errPick, other.ID)
+		var authErr *Error
+		if picked != nil || !errors.As(errPick, &authErr) || authErr.Code != "session_auth_retry" {
+			t.Fatalf("H transient Pick() %d = (%v, %v), want session_auth_retry refusal", i, picked, errPick)
 		}
-		if !isCrossAccountFailoverMetadata(optsH.Metadata) {
-			t.Fatalf("H transient Pick() %d did not set CrossAccountFailoverMetadataKey", i)
-		}
-		selector.OnResult(Result{AuthID: picked.ID, Provider: "antigravity", Model: "model", Success: true, Options: optsH})
 	}
 
 	// Recover ag-a: H must resume on ag-a without the cross-account flag.
@@ -285,7 +286,7 @@ func TestSessionAffinityTransientFailoverIgnoresAffinityOnlyAliasTouch(t *testin
 	}
 }
 
-func TestSessionAffinityQuotaFailoverStillBlocksSecondAntigravityFailover(t *testing.T) {
+func TestSessionAffinityQuotaFailureRefusesAntigravityFailover(t *testing.T) {
 	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
 		Fallback: &FillFirstSelector{},
 		TTL:      time.Hour,
@@ -314,17 +315,23 @@ func TestSessionAffinityQuotaFailoverStillBlocksSecondAntigravityFailover(t *tes
 		t.Fatalf("cold Pick() = (%v, xa=%v, err=%v), want %q without flag", picked, isCrossAccountFailoverMetadata(meta), errPick, authA.ID)
 	}
 
-	// Quota exhaustion on A genuinely rebinds to B and marks the binding cross-account.
+	// Quota exhaustion on A must refuse cross-account migration instead of rebinding to B.
 	authA.Unavailable = true
 	authA.Quota = QuotaState{Exceeded: true, NextRecoverAt: time.Now().Add(time.Hour)}
-	if picked, meta, errPick := pick(); errPick != nil || picked == nil || picked.ID != authB.ID || !isCrossAccountFailoverMetadata(meta) {
-		t.Fatalf("quota failover Pick() = (%v, xa=%v, err=%v), want flagged failover to %q", picked, isCrossAccountFailoverMetadata(meta), errPick, authB.ID)
+	if picked, _, errPick := pick(); picked != nil || errPick == nil {
+		t.Fatalf("quota-bound Pick() = (%v, %v), want refusal keeping the binding on %q", picked, errPick, authA.ID)
+	}
+	boundID, okBound := selector.boundAuthForRequest([]string{"antigravity"}, "model", cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Session-Id": []string{"quota-thread-1"}},
+		Metadata: map[string]any{},
+	})
+	if !okBound || boundID != authA.ID {
+		t.Fatalf("boundAuthForRequest after quota refusal = (%q, %v), want %q", boundID, okBound, authA.ID)
 	}
 
-	// Once rebound to B with crossAccount=true, B becoming unavailable must still refuse a second failover to C.
-	authB.Unavailable = true
-	authB.NextRetryAfter = time.Now().Add(time.Hour)
-	if picked, _, errPick := pick(); errPick == nil || picked != nil {
-		t.Fatalf("second Antigravity failover after genuine quota rebind = (%v, %v), want error refusing failover", picked, errPick)
+	authA.Unavailable = false
+	authA.Quota = QuotaState{}
+	if picked, meta, errPick := pick(); errPick != nil || picked == nil || picked.ID != authA.ID || isCrossAccountFailoverMetadata(meta) {
+		t.Fatalf("recovered Pick() = (%v, xa=%v, err=%v), want %q without cross-account flag", picked, isCrossAccountFailoverMetadata(meta), errPick, authA.ID)
 	}
 }

@@ -79,7 +79,14 @@ func TestSessionAffinityPinsOnlyAntigravityBindingsOnMixedRoute(t *testing.T) {
 				now := time.Now()
 				cooling = first
 				cool(first, now.Add(time.Hour))
-				if picked, errPick := pick(); errPick != nil || picked == nil || picked.ID != second.ID {
+				picked, errPick := pick()
+				if boundProvider == "antigravity" {
+					if errPick == nil || picked != nil {
+						t.Fatalf("Pick() with %s out of quota = (%v, %v), want refused cross-account Antigravity failover", first.ID, picked, errPick)
+					}
+					return
+				}
+				if errPick != nil || picked == nil || picked.ID != second.ID {
 					t.Fatalf("Pick() with %s out of quota = %v (err=%v), want move to %q", first.ID, picked, errPick, second.ID)
 				}
 
@@ -87,13 +94,7 @@ func TestSessionAffinityPinsOnlyAntigravityBindingsOnMixedRoute(t *testing.T) {
 				first.Unavailable = false
 				cooling = second
 				cool(second, now.Add(time.Hour))
-				picked, errPick := pick()
-				if boundProvider == "antigravity" {
-					if errPick == nil {
-						t.Fatalf("Pick() = %q, want the Antigravity binding refused", picked.ID)
-					}
-					return
-				}
+				picked, errPick = pick()
 				if errPick != nil || picked == nil || picked.ID != first.ID {
 					t.Fatalf("Pick() with %s out of quota = %v (err=%v), want move back to %q", second.ID, picked, errPick, first.ID)
 				}

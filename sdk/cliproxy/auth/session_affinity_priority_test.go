@@ -1736,16 +1736,39 @@ func TestManagerSessionAffinityRebindOnModelsAntigravitySameSessionAlternatingMo
 		t.Fatalf("turn 1 listed Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authAID)
 	}
 
-	// 2. Unlisted model on the SAME session hits 429 rate limit on authA and fails over to authB.
+	// 2. Unlisted model on the SAME established session hits 429 on authA and must
+	// refuse cross-account migration to authB.
 	failFn = func(authID, model string, _ int) error {
 		if authID == authAID && model == unlistedModel {
 			return &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate limit exceeded"}
 		}
 		return nil
 	}
+	calls[authAID] = 0
+	calls[authBID] = 0
 	resp, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: unlistedModel}, sameSessionOpts)
-	if errExec != nil || string(resp.Payload) != authBID {
-		t.Fatalf("turn 2 unlisted Execute = %q (err=%v), want failover to %q", string(resp.Payload), errExec, authBID)
+	var unlistedErr *Error
+	if !errors.As(errExec, &unlistedErr) || unlistedErr == nil || unlistedErr.Code != "session_auth_unavailable" {
+		t.Fatalf("turn 2 unlisted Execute = %q (err=%v), want session_auth_unavailable refusal", string(resp.Payload), errExec)
+	}
+	if calls[authBID] != 0 {
+		t.Fatalf("turn 2 unlisted Execute called authB %d times, want 0", calls[authBID])
+	}
+	if currentA, okA := manager.GetByID(authAID); okA && currentA != nil {
+		currentA.ModelStates = map[string]*ModelState{
+			pinnedModel:   {Status: StatusActive},
+			unlistedModel: {Status: StatusActive},
+		}
+		currentA.Unavailable = false
+		currentA.NextRetryAfter = time.Time{}
+		currentA.Quota = QuotaState{}
+		currentA.LastError = nil
+		currentA.Status = StatusActive
+		currentA.StatusMessage = ""
+		clearCooldownStateForAuth(currentA, time.Now())
+		if _, errUpd := manager.Update(ctx, currentA); errUpd != nil {
+			t.Fatalf("reset authA cooldown: %v", errUpd)
+		}
 	}
 
 	// 3. Returning to the listed model on the SAME session must keep authA (not adopt authB from unlisted failover).
@@ -1760,11 +1783,16 @@ func TestManagerSessionAffinityRebindOnModelsAntigravitySameSessionAlternatingMo
 		t.Fatalf("turn 3 listed calls = (A=%d, B=%d), want (1, 0)", calls[authAID], calls[authBID])
 	}
 
-	// 4. Repeat unlisted on authB so latestSessionBinding points to authB again, then fail authA on listed model:
-	// listed model must still bind to authA, retry authA on 502, return 503 session_auth_retry, and return 429 on quota without calling authB.
+	// 4. A normal unlisted-model turn on the same session still stays on authA.
+	failFn = nil
+	calls[authAID] = 0
+	calls[authBID] = 0
 	resp, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: unlistedModel}, sameSessionOpts)
-	if errExec != nil || string(resp.Payload) != authBID {
-		t.Fatalf("turn 4 unlisted Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authBID)
+	if errExec != nil || string(resp.Payload) != authAID {
+		t.Fatalf("turn 4 unlisted Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authAID)
+	}
+	if calls[authAID] != 1 || calls[authBID] != 0 {
+		t.Fatalf("turn 4 unlisted calls = (A=%d, B=%d), want (1, 0)", calls[authAID], calls[authBID])
 	}
 
 	prevTransientSec := transientErrorCooldownSeconds.Load()

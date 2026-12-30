@@ -64,17 +64,8 @@ func testValidGeminiTinkSignature(seed byte) string {
 	return base64.StdEncoding.EncodeToString(encoded)
 }
 
-func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
+func TestAntigravityManagerEstablishedSessionRefusesCrossAccountFailover(t *testing.T) {
 	sigA := issue4959GeminiThoughtSignature()
-	sigB := testValidGeminiTinkSignature(0x42)
-	if sigA == sigB {
-		t.Fatal("test signatures must be distinct")
-	}
-	if d := internalsignature.DecideSignatureCompatibility(internalsignature.SignatureProviderGemini, sigB, internalsignature.SignatureBlockKindGeminiFunctionCall); !d.Compatible {
-		t.Fatalf("sigB is not Gemini-compatible: %+v", d)
-	}
-	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
-
 	newUpstream := func(t *testing.T, emitSig string, failFlag *atomic.Bool) (*httptest.Server, *sync.Mutex, *[][]byte) {
 		t.Helper()
 		var mu sync.Mutex
@@ -101,270 +92,161 @@ func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
 		return srv, &mu, &bodies
 	}
 
-	t.Run("A_to_B_to_B_keeps_scrubbing_A_and_preserves_B_signatures", func(t *testing.T) {
-		cache.ClearAntigravityCredentialSignatures()
-		t.Cleanup(cache.ClearAntigravityCredentialSignatures)
-		var failA atomic.Bool
-		srvA, muA, bodiesA := newUpstream(t, sigA, &failA)
-		srvB, muB, bodiesB := newUpstream(t, sigB, nil)
+	for _, tc := range []struct {
+		name       string
+		rebindOn   string
+		lastError  *cliproxyauth.Error
+		wantCode   string
+		wantStatus int
+	}{
+		{
+			name:       "quota_error_under_any_policy",
+			rebindOn:   cliproxyauth.SessionAffinityRebindOnAny,
+			lastError:  &cliproxyauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
+			wantCode:   "session_auth_unavailable",
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name:       "transient_error_under_quota_policy",
+			rebindOn:   cliproxyauth.SessionAffinityRebindOnQuota,
+			lastError:  &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: "transient 503"},
+			wantCode:   "session_auth_retry",
+			wantStatus: http.StatusServiceUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+			var failA atomic.Bool
+			srvA, muA, bodiesA := newUpstream(t, sigA, &failA)
+			srvB, muB, bodiesB := newUpstream(t, sigA, nil)
 
-		cfg := &config.Config{RequestRetry: 1}
-		selector := cliproxyauth.NewSessionAffinitySelectorWithConfig(cliproxyauth.SessionAffinityConfig{
-			Fallback: &cliproxyauth.RoundRobinSelector{},
-			TTL:      time.Hour,
-		})
-		t.Cleanup(selector.Stop)
+			cfg := &config.Config{RequestRetry: 1}
+			selector := cliproxyauth.NewSessionAffinitySelectorWithConfig(cliproxyauth.SessionAffinityConfig{
+				Fallback: &cliproxyauth.RoundRobinSelector{},
+				TTL:      time.Hour,
+				RebindOn: tc.rebindOn,
+			})
+			t.Cleanup(selector.Stop)
 
-		mgr := cliproxyauth.NewManager(nil, selector, nil)
-		mgr.SetConfig(cfg)
-		mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
+			mgr := cliproxyauth.NewManager(nil, selector, nil)
+			mgr.SetConfig(cfg)
+			mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
 
-		authA := newRegisteredAntigravityAuth(srvA.URL, "auth-abb-a", "proj-abb-a", "rt-abb-a")
-		authB := newRegisteredAntigravityAuth(srvB.URL, "auth-abb-b", "proj-abb-b", "rt-abb-b")
-		const model = "gemini-4-carbon-high"
-		if _, errReg := mgr.Register(context.Background(), authA); errReg != nil {
-			t.Fatalf("register authA: %v", errReg)
-		}
-		if _, errReg := mgr.Register(context.Background(), authB); errReg != nil {
-			t.Fatalf("register authB: %v", errReg)
-		}
-		registerAntigravityTestModels(t, authA.ID, model)
-		registerAntigravityTestModels(t, authB.ID, model)
-		const sessionID = "sess-e2e-abb"
+			authA := newRegisteredAntigravityAuth(srvA.URL, "auth-lock-a", "proj-lock-a", "rt-lock-a")
+			authB := newRegisteredAntigravityAuth(srvB.URL, "auth-lock-b", "proj-lock-b", "rt-lock-b")
+			const model = "gemini-4-carbon-high"
+			if _, errReg := mgr.Register(context.Background(), authA); errReg != nil {
+				t.Fatalf("register authA: %v", errReg)
+			}
+			if _, errReg := mgr.Register(context.Background(), authB); errReg != nil {
+				t.Fatalf("register authB: %v", errReg)
+			}
+			registerAntigravityTestModels(t, authA.ID, model)
+			registerAntigravityTestModels(t, authB.ID, model)
+			const sessionID = "sess-e2e-lock"
 
-		// Turn 1: lands on Account A and records sigA as owned by authA.
-		turn1 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   model,
-			Payload: turn1,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			ResponseFormat:  sdktranslator.FormatAntigravity,
-			OriginalRequest: turn1,
-		}); errExec != nil {
-			t.Fatalf("turn 1 Execute() error = %v", errExec)
-		}
-		muA.Lock()
-		countA1 := len(*bodiesA)
-		muA.Unlock()
-		if countA1 != 1 {
-			t.Fatalf("turn 1 Account A calls = %d, want 1", countA1)
-		}
-
-		// Turn 2: put Account A in cooldown so the selector routes Turn 2 to Account B.
-		// Account B must NOT see sigA and records sigB from its response.
-		cooldownAuthA, okGet := mgr.GetByID(authA.ID)
-		if !okGet || cooldownAuthA == nil {
-			t.Fatal("authA missing from manager")
-		}
-		cooldownAuthA.ModelStates = map[string]*cliproxyauth.ModelState{
-			model: {
-				Unavailable:    true,
-				NextRetryAfter: time.Now().Add(time.Minute),
-				LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: "transient 503"},
-			},
-		}
-		if _, errUpd := mgr.Update(context.Background(), cooldownAuthA); errUpd != nil {
-			t.Fatalf("update authA cooldown: %v", errUpd)
-		}
-		turn2 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[
-			{"role":"user","parts":[{"text":"turn 1"}]},
-			{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"read","args":{}},"thoughtSignature":"` + sigA + `"}]},
-			{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"read","response":{"ok":true}}}]}
-		]}}`)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   model,
-			Payload: turn2,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			ResponseFormat:  sdktranslator.FormatAntigravity,
-			OriginalRequest: turn2,
-		}); errExec != nil {
-			t.Fatalf("turn 2 failover Execute() error = %v", errExec)
-		}
-		muB.Lock()
-		if len(*bodiesB) != 1 {
-			muB.Unlock()
-			t.Fatalf("turn 2 Account B calls = %d, want 1", len(*bodiesB))
-		}
-		bodyBTurn2 := string((*bodiesB)[0])
-		muB.Unlock()
-		if strings.Contains(bodyBTurn2, sigA) {
-			t.Fatalf("turn 2 failover leaked Account A signature to Account B: %s", bodyBTurn2)
-		}
-		if got := ojson.Get(bodyBTurn2, "request.contents.1.parts.0.thoughtSignature").String(); got != sentinel {
-			t.Fatalf("turn 2 first functionCall thoughtSignature = %q, want %q", got, sentinel)
-		}
-
-		// Turn 3 (A -> B -> B): normal cache hit on Account B with history carrying BOTH sigA and sigB.
-		// Account B MUST STILL scrub sigA while preserving its own sigB!
-		turn3 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[
-			{"role":"user","parts":[{"text":"turn 1"}]},
-			{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"read","args":{}},"thoughtSignature":"` + sigA + `"}]},
-			{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"read","response":{"ok":true}}}]},
-			{"role":"model","parts":[{"text":"reply B","thoughtSignature":"` + sigB + `"}]},
-			{"role":"user","parts":[{"text":"turn 3"}]}
-		]}}`)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   model,
-			Payload: turn3,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			ResponseFormat:  sdktranslator.FormatAntigravity,
-			OriginalRequest: turn3,
-		}); errExec != nil {
-			t.Fatalf("turn 3 Execute() error = %v", errExec)
-		}
-		muB.Lock()
-		if len(*bodiesB) != 2 {
-			muB.Unlock()
-			t.Fatalf("turn 3 Account B calls = %d, want 2", len(*bodiesB))
-		}
-		bodyBTurn3 := string((*bodiesB)[1])
-		muB.Unlock()
-		if strings.Contains(bodyBTurn3, sigA) {
-			t.Fatalf("turn 3 (A->B->B) leaked Account A signature to Account B: %s", bodyBTurn3)
-		}
-		if got := ojson.Get(bodyBTurn3, "request.contents.1.parts.0.thoughtSignature").String(); got != sentinel {
-			t.Fatalf("turn 3 (A->B->B) turn 1 functionCall signature = %q, want %q", got, sentinel)
-		}
-		if got := ojson.Get(bodyBTurn3, "request.contents.3.parts.0.thoughtSignature").String(); got != sigB {
-			t.Fatalf("turn 3 (A->B->B) dropped Account B's own signature: got %q, want %q", got, sigB)
-		}
-	})
-
-	t.Run("A_to_B_to_A_transient_failover_scrubs_B_and_preserves_A_signatures", func(t *testing.T) {
-		cache.ClearAntigravityCredentialSignatures()
-		t.Cleanup(cache.ClearAntigravityCredentialSignatures)
-		srvA, muA, bodiesA := newUpstream(t, sigA, nil)
-		srvB, muB, bodiesB := newUpstream(t, sigB, nil)
-
-		cfg := &config.Config{RequestRetry: 1}
-		selector := cliproxyauth.NewSessionAffinitySelectorWithConfig(cliproxyauth.SessionAffinityConfig{
-			Fallback: &cliproxyauth.RoundRobinSelector{},
-			TTL:      time.Hour,
-			RebindOn: cliproxyauth.SessionAffinityRebindOnQuota,
-		})
-		t.Cleanup(selector.Stop)
-
-		mgr := cliproxyauth.NewManager(nil, selector, nil)
-		mgr.SetConfig(cfg)
-		mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
-
-		authA := newRegisteredAntigravityAuth(srvA.URL, "auth-aba-a", "proj-aba-a", "rt-aba-a")
-		authB := newRegisteredAntigravityAuth(srvB.URL, "auth-aba-b", "proj-aba-b", "rt-aba-b")
-		const model = "gemini-4-carbon-high"
-		if _, errReg := mgr.Register(context.Background(), authA); errReg != nil {
-			t.Fatalf("register authA: %v", errReg)
-		}
-		if _, errReg := mgr.Register(context.Background(), authB); errReg != nil {
-			t.Fatalf("register authB: %v", errReg)
-		}
-		registerAntigravityTestModels(t, authA.ID, model)
-		registerAntigravityTestModels(t, authB.ID, model)
-		const sessionID = "sess-e2e-aba"
-
-		// Turn 1: binds session to Account A and records sigA.
-		turn1 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   model,
-			Payload: turn1,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			ResponseFormat:  sdktranslator.FormatAntigravity,
-			OriginalRequest: turn1,
-		}); errExec != nil {
-			t.Fatalf("turn 1 Execute() error = %v", errExec)
-		}
-
-		// Put Account A into a transient non-quota cooldown so RebindOnQuota preserves A's binding while failing over to B.
-		cooldownAuthA, okGet := mgr.GetByID(authA.ID)
-		if !okGet || cooldownAuthA == nil {
-			t.Fatal("authA missing from manager")
-		}
-		cooldownAuthA.ModelStates = map[string]*cliproxyauth.ModelState{
-			model: {
-				Unavailable:    true,
-				NextRetryAfter: time.Now().Add(time.Minute),
-				LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: "transient 503"},
-			},
-		}
-		if _, errUpd := mgr.Update(context.Background(), cooldownAuthA); errUpd != nil {
-			t.Fatalf("update authA cooldown: %v", errUpd)
-		}
-
-		// Turn 2: transient failover to Account B (preserves binding on A, marks session cross-account).
-		turn2 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[
-			{"role":"user","parts":[{"text":"turn 1"}]},
-			{"role":"model","parts":[{"text":"reply A","thoughtSignature":"` + sigA + `"}]},
-			{"role":"user","parts":[{"text":"turn 2"}]}
-		]}}`)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   model,
-			Payload: turn2,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			ResponseFormat:  sdktranslator.FormatAntigravity,
-			OriginalRequest: turn2,
-		}); errExec != nil {
-			t.Fatalf("turn 2 transient failover Execute() error = %v", errExec)
-		}
-		muB.Lock()
-		if len(*bodiesB) != 1 {
-			muB.Unlock()
-			t.Fatalf("turn 2 Account B calls = %d, want 1", len(*bodiesB))
-		}
-		bodyBTurn2 := string((*bodiesB)[0])
-		muB.Unlock()
-		if strings.Contains(bodyBTurn2, sigA) {
-			t.Fatalf("turn 2 leaked Account A signature to Account B: %s", bodyBTurn2)
-		}
-
-		// Recover Account A.
-		recoveredAuthA, _ := mgr.GetByID(authA.ID)
-		recoveredAuthA.ModelStates = map[string]*cliproxyauth.ModelState{
-			model: {Unavailable: false},
-		}
-		if _, errUpd := mgr.Update(context.Background(), recoveredAuthA); errUpd != nil {
-			t.Fatalf("recover authA: %v", errUpd)
-		}
-
-		// Turn 3 (A -> B -> A): returns to Account A with history carrying BOTH sigA and sigB.
-		// Account A MUST preserve sigA and scrub sigB!
-		turn3 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[
-			{"role":"user","parts":[{"text":"turn 1"}]},
-			{"role":"model","parts":[{"text":"reply A","thoughtSignature":"` + sigA + `"}]},
-			{"role":"user","parts":[{"text":"turn 2"}]},
-			{"role":"model","parts":[{"functionCall":{"id":"call-b","name":"read","args":{}},"thoughtSignature":"` + sigB + `"}]},
-			{"role":"user","parts":[{"functionResponse":{"id":"call-b","name":"read","response":{"ok":true}}}]}
-		]}}`)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   model,
-			Payload: turn3,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			ResponseFormat:  sdktranslator.FormatAntigravity,
-			OriginalRequest: turn3,
-		}); errExec != nil {
-			t.Fatalf("turn 3 (A->B->A) Execute() error = %v", errExec)
-		}
-		muA.Lock()
-		if len(*bodiesA) != 2 {
+			turn1 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+			if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+				Model:   model,
+				Payload: turn1,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatAntigravity,
+				ResponseFormat:  sdktranslator.FormatAntigravity,
+				OriginalRequest: turn1,
+			}); errExec != nil {
+				t.Fatalf("turn 1 Execute() error = %v", errExec)
+			}
+			muA.Lock()
+			if len(*bodiesA) != 1 {
+				muA.Unlock()
+				t.Fatalf("turn 1 Account A calls = %d, want 1", len(*bodiesA))
+			}
 			muA.Unlock()
-			t.Fatalf("turn 3 Account A calls = %d, want 2", len(*bodiesA))
-		}
-		bodyATurn3 := string((*bodiesA)[1])
-		muA.Unlock()
-		if strings.Contains(bodyATurn3, sigB) {
-			t.Fatalf("turn 3 (A->B->A) leaked Account B signature to Account A: %s", bodyATurn3)
-		}
-		if got := ojson.Get(bodyATurn3, "request.contents.1.parts.0.thoughtSignature").String(); got != sigA {
-			t.Fatalf("turn 3 (A->B->A) dropped Account A's own signature: got %q, want %q", got, sigA)
-		}
-		if got := ojson.Get(bodyATurn3, "request.contents.3.parts.0.thoughtSignature").String(); got != sentinel {
-			t.Fatalf("turn 3 (A->B->A) foreign B functionCall signature = %q, want %q", got, sentinel)
-		}
-	})
+
+			cooldownAuthA, okGet := mgr.GetByID(authA.ID)
+			if !okGet || cooldownAuthA == nil {
+				t.Fatal("authA missing from manager")
+			}
+			cooldownAuthA.ModelStates = map[string]*cliproxyauth.ModelState{
+				model: {
+					Unavailable:    true,
+					NextRetryAfter: time.Now().Add(time.Minute),
+					LastError:      tc.lastError,
+				},
+			}
+			if _, errUpd := mgr.Update(context.Background(), cooldownAuthA); errUpd != nil {
+				t.Fatalf("update authA cooldown: %v", errUpd)
+			}
+
+			turn2 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[
+				{"role":"user","parts":[{"text":"turn 1"}]},
+				{"role":"model","parts":[{"text":"reply A","thoughtSignature":"` + sigA + `"}]},
+				{"role":"user","parts":[{"text":"turn 2"}]}
+			]}}`)
+			_, errTurn2 := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+				Model:   model,
+				Payload: turn2,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatAntigravity,
+				ResponseFormat:  sdktranslator.FormatAntigravity,
+				OriginalRequest: turn2,
+			})
+			var authErr *cliproxyauth.Error
+			if !errors.As(errTurn2, &authErr) || authErr.Code != tc.wantCode || authErr.HTTPStatus != tc.wantStatus {
+				t.Fatalf("turn 2 error = %v, want %s/%d refusal", errTurn2, tc.wantCode, tc.wantStatus)
+			}
+			muA.Lock()
+			countA := len(*bodiesA)
+			muA.Unlock()
+			muB.Lock()
+			countB := len(*bodiesB)
+			muB.Unlock()
+			if countA != 1 || countB != 0 {
+				t.Fatalf("turn 2 calls A=%d B=%d, want locked conversation to make no cross-account call", countA, countB)
+			}
+
+			recoveredAuthA, _ := mgr.GetByID(authA.ID)
+			recoveredAuthA.ModelStates = map[string]*cliproxyauth.ModelState{
+				model: {Unavailable: false},
+			}
+			if _, errUpd := mgr.Update(context.Background(), recoveredAuthA); errUpd != nil {
+				t.Fatalf("recover authA: %v", errUpd)
+			}
+
+			turn3 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[
+				{"role":"user","parts":[{"text":"turn 1"}]},
+				{"role":"model","parts":[{"text":"reply A","thoughtSignature":"` + sigA + `"}]},
+				{"role":"user","parts":[{"text":"turn 2"}]}
+			]}}`)
+			if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+				Model:   model,
+				Payload: turn3,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatAntigravity,
+				ResponseFormat:  sdktranslator.FormatAntigravity,
+				OriginalRequest: turn3,
+			}); errExec != nil {
+				t.Fatalf("turn 3 recovery Execute() error = %v", errExec)
+			}
+			muA.Lock()
+			if len(*bodiesA) != 2 {
+				muA.Unlock()
+				t.Fatalf("turn 3 Account A calls = %d, want 2", len(*bodiesA))
+			}
+			bodyATurn3 := string((*bodiesA)[1])
+			muA.Unlock()
+			if got := ojson.Get(bodyATurn3, "request.contents.1.parts.0.thoughtSignature").String(); got != sigA {
+				t.Fatalf("turn 3 dropped Account A thoughtSignature: got %q, want %q", got, sigA)
+			}
+			muB.Lock()
+			countB = len(*bodiesB)
+			muB.Unlock()
+			if countB != 0 {
+				t.Fatalf("Account B calls = %d, want 0 across locked conversation", countB)
+			}
+		})
+	}
 }
 
 func TestAntigravityDefaultNonAffinitySelectorThirdRequestScrubsHistoricalForeignSignature(t *testing.T) {

@@ -108,6 +108,11 @@ const (
 	// CrossAccountFailoverMetadataKey indicates that the current execution attempt failed over
 	// to a different credential than the session's previously bound or attempted auth.
 	CrossAccountFailoverMetadataKey = "cross_account_failover"
+	// AntigravityStatelessControlMetadataKey marks a native-ingress Antigravity
+	// control-plane request that carries no conversation session or trajectory
+	// identity. Such requests may move to another healthy credential, while
+	// conversation-bound sessions stay pinned to their original credential.
+	AntigravityStatelessControlMetadataKey = "antigravity_stateless_control"
 )
 
 // Request encapsulates the translated payload that will be sent to a provider executor.

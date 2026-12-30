@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -34,9 +35,10 @@ const (
 	// Official agy print and TUI modes do not gzip requests by default; runtime
 	// env/config (router: antigravity.gzip-request-min-bytes) opts in. -1 keeps
 	// the default wire behavior uncompressed until configured otherwise.
-	nativeIngressDefaultGzipBytes   = -1
-	nativeIngressAffinityTTL        = 2 * time.Hour
-	nativeIngressAffinityMaxEntries = 4096
+	nativeIngressDefaultGzipBytes      = -1
+	nativeIngressAffinityTTL           = 2 * time.Hour
+	nativeIngressTrajectoryAffinityTTL = 24 * time.Hour
+	nativeIngressAffinityMaxEntries    = 4096
 )
 
 type nativeIngressAffinityEntry struct {
@@ -201,23 +203,30 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	pinAssertion := extractNativePinAssertion(c.Request.Header)
 	clientID := strings.TrimSpace(c.GetHeader("X-Agy-Client-Id"))
 	bodyHasSession := hasAntigravitySessionIdentity(body)
+	headerHasSession := strings.TrimSpace(c.GetHeader("X-Session-ID")) != ""
+	statelessControl := !bodyHasSession && !headerHasSession && strings.TrimSpace(trajectoryID) == ""
 	selectionHeaders := c.Request.Header.Clone()
 	if selectionHeaders == nil {
 		selectionHeaders = make(http.Header)
 	}
 	manager := s.handlers.AuthManager
 	clientBindingBound := clientID != "" && nativeIngressClientBindingBound(manager, clientID)
-	if clientID != "" && strings.TrimSpace(selectionHeaders.Get("X-Session-ID")) == "" {
-		if !bodyHasSession || clientBindingBound {
-			selectionHeaders.Set("X-Session-ID", "client:"+clientID)
-		}
+	if clientID != "" && strings.TrimSpace(selectionHeaders.Get("X-Session-ID")) == "" && statelessControl {
+		selectionHeaders.Set("X-Session-ID", "client:"+clientID)
 	}
+	trajectoryOwnerAuthID := s.lookupNativeIngressTrajectoryAuth(trajectoryID)
 	preferredAuthID := ""
-	if trajectoryID != "" {
-		preferredAuthID = s.lookupNativeIngressTrajectoryAuth(trajectoryID)
-	}
-	if preferredAuthID == "" && !bodyHasSession {
-		preferredAuthID = s.preferredNativeIngressClientAuth(clientID, clientBindingBound)
+	if trajectoryOwnerAuthID == "" {
+		switch {
+		case statelessControl:
+			preferredAuthID = s.preferredNativeIngressClientAuth(clientID, clientBindingBound)
+		case bodyHasSession:
+			if !s.nativeIngressBodySessionBound(manager, selectionHeaders, body, model) {
+				preferredAuthID = s.latestNativeIngressClientAuth(clientID)
+			}
+		case trajectoryID != "":
+			preferredAuthID = s.latestNativeIngressClientAuth(clientID)
+		}
 	}
 	executor, okExec := manager.Executor("antigravity")
 	if !okExec || executor == nil {
@@ -226,13 +235,17 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	}
 	preparer, _ := executor.(coreauth.RequestAuthPreparer)
 
+	selectionMetadata := map[string]any{}
+	if statelessControl {
+		selectionMetadata[cliproxyexecutor.AntigravityStatelessControlMetadataKey] = true
+	}
 	opts := cliproxyexecutor.Options{
 		Stream:          strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent") || c.Request.URL.Query().Get("alt") == "sse",
 		Alt:             c.Request.URL.Query().Get("alt"),
 		Headers:         selectionHeaders,
 		OriginalRequest: body,
 		SourceFormat:    sdktranslator.FormatAntigravity,
-		Metadata:        map[string]any{},
+		Metadata:        selectionMetadata,
 	}
 	pool := cfg.IngressPool()
 	maxRetry := manager.MaxRetryCredentials()
@@ -244,7 +257,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		if maxRetry > 0 && attempt >= maxRetry {
 			break
 		}
-		selected, errSelect := s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool, path, pinAssertion, preferredAuthID)
+		selected, errSelect := s.selectNativeIngressAuth(c.Request.Context(), manager, model, opts, tried, pool, path, pinAssertion, preferredAuthID, trajectoryOwnerAuthID)
 		if errSelect != nil {
 			if lastResponse != nil {
 				writeNativeIngressAttempt(c, lastResponse)
@@ -293,7 +306,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 				selected = prepared
 			}
 		}
-		s.rememberNativeIngressAffinity(clientID, trajectoryID, selected.ID)
+		s.rememberNativeIngressClientAffinity(clientID, selected.ID)
 
 		alreadyRefreshed := false
 		for {
@@ -308,7 +321,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 			}
 			if retryAuth != nil {
 				selected = retryAuth
-				s.rememberNativeIngressAffinity(clientID, trajectoryID, selected.ID)
+				s.rememberNativeIngressClientAffinity(clientID, selected.ID)
 				alreadyRefreshed = true
 				continue
 			}
@@ -326,6 +339,9 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 			attemptResp.accountID = selected.ID
 			if profile, okProfile := antigravity.ProfileForMetadata(latestAuthSnapshot(manager, selected).Metadata); okProfile {
 				attemptResp.profileID = profile.ProfileID
+			}
+			if trajectoryID != "" && attemptResp.status >= http.StatusOK && attemptResp.status < http.StatusMultipleChoices {
+				s.rememberNativeIngressTrajectoryAffinity(trajectoryID, selected.ID)
 			}
 			if attemptResp.stream != nil {
 				defer func() { _ = attemptResp.stream.Close() }()
@@ -537,11 +553,10 @@ func nativeIngressClientBindingBound(manager *coreauth.Manager, clientID string)
 	return status == "bound"
 }
 
-func (s *Server) rememberNativeIngressAffinity(clientID, trajectoryID, authID string) {
+func (s *Server) rememberNativeIngressClientAffinity(clientID, authID string) {
 	clientID = strings.TrimSpace(clientID)
-	trajectoryID = strings.TrimSpace(trajectoryID)
 	authID = strings.TrimSpace(authID)
-	if s == nil || authID == "" || (clientID == "" && trajectoryID == "") {
+	if s == nil || authID == "" || clientID == "" {
 		return
 	}
 	now := time.Now()
@@ -569,7 +584,45 @@ func (s *Server) rememberNativeIngressAffinity(clientID, trajectoryID, authID st
 		(*entries)[key] = entry
 	}
 	store(&s.nativeIngressAffinity.clients, clientID)
-	store(&s.nativeIngressAffinity.trajectories, trajectoryID)
+}
+
+// rememberNativeIngressTrajectoryAffinity pins a trajectory to the first
+// credential that accepted it. Later requests carrying the same trajectory must
+// not drift to another account, even if session-affinity bindings are cleared.
+func (s *Server) rememberNativeIngressTrajectoryAffinity(trajectoryID, authID string) {
+	trajectoryID = strings.TrimSpace(trajectoryID)
+	authID = strings.TrimSpace(authID)
+	if s == nil || trajectoryID == "" || authID == "" {
+		return
+	}
+	now := time.Now()
+	s.nativeIngressAffinity.mu.Lock()
+	defer s.nativeIngressAffinity.mu.Unlock()
+	entries := &s.nativeIngressAffinity.trajectories
+	if *entries == nil {
+		*entries = make(map[string]nativeIngressAffinityEntry)
+	}
+	for existingKey, existing := range *entries {
+		if !now.Before(existing.expiresAt) {
+			delete(*entries, existingKey)
+		}
+	}
+	if existing, ok := (*entries)[trajectoryID]; ok {
+		if existing.authID != "" && existing.authID != authID {
+			// First-owner-wins: keep the original credential pin.
+			return
+		}
+		existing.expiresAt = now.Add(nativeIngressTrajectoryAffinityTTL)
+		(*entries)[trajectoryID] = existing
+		return
+	}
+	for len(*entries) >= nativeIngressAffinityMaxEntries {
+		for existingKey := range *entries {
+			delete(*entries, existingKey)
+			break
+		}
+	}
+	(*entries)[trajectoryID] = nativeIngressAffinityEntry{authID: authID, expiresAt: now.Add(nativeIngressTrajectoryAffinityTTL)}
 }
 
 func (s *Server) lookupNativeIngressAffinity(entries map[string]nativeIngressAffinityEntry, key string) string {
@@ -604,9 +657,46 @@ func (s *Server) preferredNativeIngressClientAuth(clientID string, clientBinding
 	if s == nil || clientBindingBound || strings.TrimSpace(clientID) == "" {
 		return ""
 	}
+	return s.latestNativeIngressClientAuth(clientID)
+}
+
+func (s *Server) latestNativeIngressClientAuth(clientID string) string {
+	if s == nil || strings.TrimSpace(clientID) == "" {
+		return ""
+	}
 	s.nativeIngressAffinity.mu.Lock()
 	defer s.nativeIngressAffinity.mu.Unlock()
 	return s.lookupNativeIngressAffinity(s.nativeIngressAffinity.clients, clientID)
+}
+
+// nativeIngressBodySessionBound reports whether any session identity carried by
+// the request body (cascade/session IDs and their aliases) already has an
+// affinity binding. New conversations may prefer the client's last account,
+// while established conversations must resolve through their own binding.
+func (s *Server) nativeIngressBodySessionBound(manager *coreauth.Manager, headers http.Header, body []byte, model string) bool {
+	if manager == nil || len(body) == 0 {
+		return false
+	}
+	info, ok := cliproxysession.ExtractSessionInfo(headers, body, nil)
+	if !ok {
+		return false
+	}
+	probeModel := strings.TrimSpace(model)
+	if probeModel == "" {
+		probeModel = "session-binding-probe"
+	}
+	candidates := make([]string, 0, 2+len(info.AliasSessionIDs))
+	candidates = append(candidates, info.SessionID, info.ParentSessionID)
+	candidates = append(candidates, info.AliasSessionIDs...)
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		if _, status := manager.LookupSessionAffinity("antigravity", probeModel, candidate); status == "bound" {
+			return true
+		}
+	}
+	return false
 }
 
 func nativeIngressPreferAuthTried(manager *coreauth.Manager, tried map[string]struct{}, preferredAuthID string) map[string]struct{} {
@@ -638,7 +728,62 @@ func nativeIngressPreferAuthTried(manager *coreauth.Manager, tried map[string]st
 	return preferTried
 }
 
-func (s *Server) selectNativeIngressAuth(ctx context.Context, manager *coreauth.Manager, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, pool []string, path string, assertion nativePinAssertion, preferredAuthID string) (*coreauth.Auth, error) {
+func nativeIngressTrajectoryUnavailableError(cause error) *coreauth.Error {
+	message := "trajectory is pinned to an Antigravity credential that is unavailable; start a new conversation"
+	if cause != nil && strings.TrimSpace(cause.Error()) != "" {
+		message += ": " + cause.Error()
+	}
+	return &coreauth.Error{
+		Code:       "trajectory_auth_unavailable",
+		Message:    message,
+		HTTPStatus: http.StatusConflict,
+	}
+}
+
+func nativeIngressRequiredAuthTried(manager *coreauth.Manager, tried map[string]struct{}, requiredAuthID string) (map[string]struct{}, bool) {
+	requiredAuthID = strings.TrimSpace(requiredAuthID)
+	if manager == nil || requiredAuthID == "" {
+		return nil, false
+	}
+	if _, alreadyTried := tried[requiredAuthID]; alreadyTried {
+		return nil, false
+	}
+	requiredTried := make(map[string]struct{}, len(tried)+16)
+	for authID := range tried {
+		requiredTried[authID] = struct{}{}
+	}
+	found := false
+	for _, auth := range manager.List() {
+		if auth == nil {
+			continue
+		}
+		if auth.ID == requiredAuthID {
+			found = true
+			continue
+		}
+		requiredTried[auth.ID] = struct{}{}
+	}
+	if !found {
+		return nil, false
+	}
+	return requiredTried, true
+}
+
+func (s *Server) selectNativeIngressAuth(ctx context.Context, manager *coreauth.Manager, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, pool []string, path string, assertion nativePinAssertion, preferredAuthID string, requiredAuthID string) (*coreauth.Auth, error) {
+	if requiredAuthID = strings.TrimSpace(requiredAuthID); requiredAuthID != "" {
+		requiredTried, ok := nativeIngressRequiredAuthTried(manager, tried, requiredAuthID)
+		if !ok {
+			return nil, nativeIngressTrajectoryUnavailableError(nil)
+		}
+		selected, errSelect := s.pickNativeIngressAuth(ctx, manager, model, opts, requiredTried, pool, path, assertion)
+		if errSelect != nil {
+			return nil, nativeIngressTrajectoryUnavailableError(errSelect)
+		}
+		if selected == nil {
+			return nil, nativeIngressTrajectoryUnavailableError(nil)
+		}
+		return selected, nil
+	}
 	if preferTried := nativeIngressPreferAuthTried(manager, tried, preferredAuthID); preferTried != nil {
 		if selected, errSelect := s.pickNativeIngressAuth(ctx, manager, model, opts, preferTried, pool, path, assertion); errSelect == nil && selected != nil {
 			return selected, nil

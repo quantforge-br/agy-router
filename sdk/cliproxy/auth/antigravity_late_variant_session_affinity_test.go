@@ -273,27 +273,20 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 			Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED"},
 		})
 
-		// Turn 2: authA is rejected by CheckAntigravityTargetModel and must fail over AND rebind to authB.
+		// Turn 2: authA is rejected by CheckAntigravityTargetModel. The established
+		// session must stay bound to authA instead of migrating to authB.
 		calls[authA.ID] = 0
 		calls[authB.ID] = 0
 		resp, errExec = manager.Execute(ctx, []string{provider}, req, opts)
-		if errExec != nil || string(resp.Payload) != authB.ID {
-			t.Fatalf("failover Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authB.ID)
+		if errExec == nil {
+			t.Fatalf("quota-blocked established session Execute = %q, want error", string(resp.Payload))
+		}
+		if calls[authB.ID] != 0 {
+			t.Fatalf("quota-blocked established session called authB %d times, want 0", calls[authB.ID])
 		}
 		boundID, okBound := affinity.boundAuthForRequest([]string{provider}, routeModel, opts)
-		if !okBound || boundID != authB.ID {
-			t.Fatalf("boundAuthForRequest after quota failover = (%q, %v), want (%q, true)", boundID, okBound, authB.ID)
-		}
-
-		// Turn 3: must route directly to authB without probing authA again.
-		calls[authA.ID] = 0
-		calls[authB.ID] = 0
-		resp, errExec = manager.Execute(ctx, []string{provider}, req, opts)
-		if errExec != nil || string(resp.Payload) != authB.ID {
-			t.Fatalf("post-rebind Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authB.ID)
-		}
-		if calls[authA.ID] != 0 || calls[authB.ID] != 1 {
-			t.Fatalf("post-rebind calls = (A=%d, B=%d), want (0, 1)", calls[authA.ID], calls[authB.ID])
+		if !okBound || boundID != authA.ID {
+			t.Fatalf("boundAuthForRequest after quota refusal = (%q, %v), want (%q, true)", boundID, okBound, authA.ID)
 		}
 	})
 
@@ -473,17 +466,20 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 			t.Fatalf("direct shouldPreserveBindingWhenUnavailable() = true for quota-exhausted late variant, want false")
 		}
 
-		// Turn 2 (stream): must fail over AND rebind to authB.
+		// Turn 2 (stream): the established stream session must refuse cross-account failover.
 		res2, errStream := manager.ExecuteStream(ctx, []string{provider}, req, opts)
-		if errStream != nil {
-			t.Fatalf("failover ExecuteStream err=%v", errStream)
+		if errStream == nil {
+			if res2 != nil {
+				_ = readStream(res2)
+			}
+			t.Fatal("quota-blocked established stream session succeeded, want refusal")
 		}
-		if got := readStream(res2); got != authB.ID {
-			t.Fatalf("failover ExecuteStream payload = %q, want %q", got, authB.ID)
+		if calls[authB.ID] != 0 {
+			t.Fatalf("quota-blocked established stream session called authB %d times, want 0", calls[authB.ID])
 		}
 		boundID, okBound := affinity.boundAuthForRequest([]string{provider}, routeModel, opts)
-		if !okBound || boundID != authB.ID {
-			t.Fatalf("stream boundAuthForRequest = (%q, %v), want (%q, true)", boundID, okBound, authB.ID)
+		if !okBound || boundID != authA.ID {
+			t.Fatalf("stream boundAuthForRequest after refusal = (%q, %v), want (%q, true)", boundID, okBound, authA.ID)
 		}
 	})
 
@@ -655,9 +651,11 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 					ctx := context.Background()
 
 					fail502 := false
+					calls := make(map[string]int)
 					manager.RegisterExecutor(scriptedFailoverExecutor{
 						provider: provider,
 						execute: func(attemptCtx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+							calls[auth.ID]++
 							// Simulate a post-auth interceptor routing away from cooled targetHigh
 							// to a healthy variant (either targetLow or base routeModel).
 							if executedVariant != routeModel {
@@ -701,21 +699,19 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 					// Turn 2: executedVariant hits transient 502. Classification must follow
 					// observed executedVariant (transient), NOT inferred cooled targetHigh.
 					fail502 = true
+					calls[authA.ID] = 0
+					calls[authB.ID] = 0
 					resp, errExec = manager.Execute(ctx, []string{provider}, req, opts)
-					if mode == SessionAffinityRebindOnNever {
-						var authErr *Error
-						if !errors.As(errExec, &authErr) || authErr == nil || authErr.Code != "session_auth_retry" || authErr.HTTPStatus != http.StatusServiceUnavailable {
-							t.Fatalf("rebind-on=never 502 on %s = %v, want 503 session_auth_retry", executedVariant, errExec)
-						}
-						return
+					var authErr *Error
+					if !errors.As(errExec, &authErr) || authErr == nil || authErr.Code != "session_auth_retry" || authErr.HTTPStatus != http.StatusServiceUnavailable {
+						t.Fatalf("rebind-on=%s 502 on %s = %v (payload=%q), want 503 session_auth_retry", mode, executedVariant, errExec, string(resp.Payload))
 					}
-
-					if errExec != nil || string(resp.Payload) != authB.ID {
-						t.Fatalf("rebind-on=quota transient failover = %q (err=%v), want %q", string(resp.Payload), errExec, authB.ID)
+					if calls[authB.ID] != 0 {
+						t.Fatalf("rebind-on=%s 502 on %s called authB %d times, want 0", mode, executedVariant, calls[authB.ID])
 					}
 					boundID, okBound := affinity.boundAuthForRequest([]string{provider}, routeModel, opts)
 					if !okBound || boundID != authA.ID {
-						t.Fatalf("rebind-on=quota transient 502 on %s rebound to (%q, %v), want preserved (%q, true)", executedVariant, boundID, okBound, authA.ID)
+						t.Fatalf("rebind-on=%s transient 502 on %s rebound to (%q, %v), want preserved (%q, true)", mode, executedVariant, boundID, okBound, authA.ID)
 					}
 				})
 			}

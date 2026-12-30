@@ -1600,7 +1600,29 @@ func TestSessionBindingRestore_Issue9130_AntigravityCrossAccountAndVerifiedAlias
 	}
 	mgr1.MarkResult(context.Background(), Result{AuthID: "ag-a", Provider: "antigravity", Model: "claude-sonnet-4-5", Options: opts1, Success: true})
 
-	// Put ag-a in quota cooldown so session fails over once to ag-b (setting CrossAccount = true).
+	// The initial successful binding must be persisted as non-cross-account with
+	// the verified FNV alias key.
+	plugin1.mu.Lock()
+	initialCommit := plugin1.committedEvents[len(plugin1.committedEvents)-1]
+	commitsBefore := len(plugin1.committedEvents)
+	plugin1.mu.Unlock()
+	if initialCommit.CrossAccount {
+		t.Fatal("initial AG commit CrossAccount=true, want false")
+	}
+	wantAliasKey := ExplicitSessionKey("session:" + fnvRaw)
+	foundAliasKey := false
+	for _, ak := range initialCommit.AliasSessionKeys {
+		if ak == wantAliasKey {
+			foundAliasKey = true
+			break
+		}
+	}
+	if !foundAliasKey {
+		t.Fatalf("committed AG AliasSessionKeys = %v, want verified FNV key %q", initialCommit.AliasSessionKeys, wantAliasKey)
+	}
+
+	// Put ag-a in quota cooldown: the established session must refuse failover
+	// to the plugin's preferred ag-b instead of migrating accounts.
 	clock.Advance(time.Minute)
 	mgr1.mu.Lock()
 	mgr1.auths["ag-a"].ModelStates = map[string]*ModelState{
@@ -1618,43 +1640,29 @@ func TestSessionBindingRestore_Issue9130_AntigravityCrossAccountAndVerifiedAlias
 
 	optsFailover := agOpts()
 	a2, _, err2 := mgr1.pickNext(context.Background(), "antigravity", "claude-sonnet-4-5", optsFailover, nil)
-	if err2 != nil || a2.ID != "ag-b" {
-		t.Fatalf("AG cross-account failover pick = (%v, %v), want ag-b", a2, err2)
+	if err2 == nil || a2 != nil {
+		t.Fatalf("AG cross-account failover pick = (%v, %v), want refusal keeping ag-a", a2, err2)
 	}
-	mgr1.MarkResult(context.Background(), Result{AuthID: "ag-b", Provider: "antigravity", Model: "claude-sonnet-4-5", Options: optsFailover, Success: true})
-
-	// Verify persisted record captured CrossAccount=true and verified FNV AliasSessionKeys.
 	plugin1.mu.Lock()
-	lastCommit := plugin1.committedEvents[len(plugin1.committedEvents)-1]
+	commitsAfter := len(plugin1.committedEvents)
 	plugin1.mu.Unlock()
-	if !lastCommit.CrossAccount {
-		t.Fatal("last committed AG failover event has CrossAccount=false, want true")
-	}
-	wantAliasKey := ExplicitSessionKey("session:" + fnvRaw)
-	foundAliasKey := false
-	for _, ak := range lastCommit.AliasSessionKeys {
-		if ak == wantAliasKey {
-			foundAliasKey = true
-			break
-		}
-	}
-	if !foundAliasKey {
-		t.Fatalf("committed AG AliasSessionKeys = %v, want verified FNV key %q", lastCommit.AliasSessionKeys, wantAliasKey)
+	if commitsAfter != commitsBefore {
+		t.Fatalf("refused AG failover committed %d new binding events, want 0", commitsAfter-commitsBefore)
 	}
 
-	// Restart proxy: returning chat restores to ag-b with CrossAccount preserved.
+	// Restart proxy: returning chat restores the original ag-a binding.
 	clock.Advance(time.Minute)
 	plugin2 := &fakeAdvisorAndRestorerPlugin{store: store, advisorPreferred: "ag-c", advisorEnabled: true, restorerEnabled: true}
 	mgr2 := newAGManager(plugin2)
 	optsRestore := agOpts()
 	a3, _, err3 := mgr2.pickNext(context.Background(), "antigravity", "claude-sonnet-4-5", optsRestore, nil)
-	if err3 != nil || a3.ID != "ag-b" {
-		t.Fatalf("post-restart AG restore pick = (%v, %v), want ag-b", a3, err3)
+	if err3 != nil || a3.ID != "ag-a" {
+		t.Fatalf("post-restart AG restore pick = (%v, %v), want ag-a", a3, err3)
 	}
 
-	// Now ag-b hits quota cooldown: because CrossAccount was restored, Antigravity MUST refuse a second failover to ag-c.
+	// When ag-a is cooling, the restored Antigravity binding must refuse ag-c.
 	mgr2.mu.Lock()
-	mgr2.auths["ag-b"].ModelStates = map[string]*ModelState{
+	mgr2.auths["ag-a"].ModelStates = map[string]*ModelState{
 		"claude-sonnet-4-5": {
 			Status:         StatusActive,
 			Unavailable:    true,
@@ -1666,7 +1674,7 @@ func TestSessionBindingRestore_Issue9130_AntigravityCrossAccountAndVerifiedAlias
 
 	a4, _, err4 := mgr2.pickNext(context.Background(), "antigravity", "claude-sonnet-4-5", agOpts(), nil)
 	if err4 == nil || a4 != nil {
-		t.Fatalf("second AG cross-account failover after restore = (%v, %v), want error refusing failover", a4, err4)
+		t.Fatalf("AG cross-account failover after restore = (%v, %v), want error refusing failover", a4, err4)
 	}
 
 	// Empty-cache release via the verified FNV alias clears the persisted cascade record.

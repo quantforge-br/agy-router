@@ -25,6 +25,10 @@ type sessionBinding struct {
 	primaryKeySessionIDs map[string]string
 	provider             string
 	sequence             uint64
+	// established is set after the bound credential completes a successful
+	// request for this session. Established sessions must not silently migrate
+	// to another credential.
+	established bool
 }
 
 // sessionEntry stores an auth binding, its identifier aliases, and expiration.
@@ -1624,6 +1628,7 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		if selectedPreviousAuthID != "" && selectedPreviousAuthID != authID {
 			// Never carry an older credential's provider onto a different bound credential.
 			binding.provider = added.provider
+			binding.established = false
 		}
 		if binding.sessionID == "" && added.sessionID != "" {
 			binding.sessionID = added.sessionID
@@ -1637,6 +1642,11 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		}
 	}
 	binding = pruneBindingAliasesToKeys(aliases, binding)
+	if recordSelection {
+		if c.bindingEstablishedLocked(authID, bindingIdentitySessionIDs(binding)...) {
+			binding.established = true
+		}
+	}
 	currentModel := sessionAffinityCacheKeyModel(aliases[0])
 	currentProtected := currentModel != "" && c.protectModel != nil && c.protectModel(currentModel)
 	var stalePeers []sessionEntry
@@ -2213,8 +2223,85 @@ func (c *SessionCache) touchWithDetails(sessionID, expectedAuthID string) (obser
 	}
 	expires := now.Add(c.ttl)
 	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
-	c.replaceAliasGroupsLocked(expectedAuthID, expires, aliases, entry.binding, entry.crossAccount, entry)
+	binding := entry.binding
+	binding.established = true
+	c.replaceAliasGroupsLocked(expectedAuthID, expires, aliases, binding, entry.crossAccount, entry)
 	return now, expires, c.invalidationEpoch, entry.crossAccount, bindingIdentitySessionIDs(entry.binding), true
+}
+
+// bindingEstablished reports whether any of sessionIDs has a successful
+// established binding to authID.
+func (c *SessionCache) bindingEstablished(authID string, sessionIDs ...string) bool {
+	if c == nil || authID == "" || len(sessionIDs) == 0 {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.bindingEstablishedLocked(authID, sessionIDs...)
+}
+
+func (c *SessionCache) bindingEstablishedLocked(authID string, sessionIDs ...string) bool {
+	if c == nil || authID == "" || len(sessionIDs) == 0 {
+		return false
+	}
+	for _, sid := range sessionIDs {
+		if sid == "" {
+			continue
+		}
+		if entry, ok := c.entries[sid]; ok && entry.authID == authID && entry.binding.established {
+			return true
+		}
+		for key := range c.sessionGroups[sid] {
+			if group, ok := c.groups[key]; ok && group.authID == authID && group.binding.established {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// markBindingEstablished marks an existing binding owned by authID as
+// established. Restored committed bindings use this because a persisted
+// binding originated from an already successful session.
+func (c *SessionCache) markBindingEstablished(authID string, sessionIDs ...string) {
+	if c == nil || authID == "" || len(sessionIDs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seen := make(map[string]struct{})
+	markGroup := func(key string) {
+		if key == "" {
+			return
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return
+		}
+		group, ok := c.groups[key]
+		if !ok || group.authID != authID || group.binding.established {
+			return
+		}
+		seen[key] = struct{}{}
+		old := group
+		group.binding.established = true
+		c.groups[key] = group
+		for _, alias := range group.aliases {
+			if entry, exists := c.entries[alias]; exists && sameSessionEntryGroup(entry, old) {
+				c.entries[alias] = group
+			}
+		}
+	}
+	for _, sid := range sessionIDs {
+		if sid == "" {
+			continue
+		}
+		for key := range c.sessionGroups[sid] {
+			markGroup(key)
+		}
+		if entry, ok := c.entries[sid]; ok && entry.authID == authID && len(entry.aliases) > 0 {
+			markGroup(entry.aliases[0])
+		}
+	}
 }
 
 // CompareAndDelete removes the session binding only if it is currently bound to expectedAuthID.

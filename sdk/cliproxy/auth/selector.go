@@ -2226,6 +2226,31 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
+	statelessAGControl := isAntigravityStatelessControlRequest(provider, opts.Metadata)
+	sessionBindingProbeIDs := func(extra ...string) []string {
+		ids := make([]string, 0, 4+len(aliasIDs)+len(extra))
+		add := func(sid string) {
+			if sid = strings.TrimSpace(sid); sid != "" {
+				ids = append(ids, sid)
+			}
+		}
+		add(primaryID)
+		add(canonicalID)
+		add(fallbackID)
+		for _, sid := range aliasIDs {
+			add(sid)
+		}
+		for _, sid := range extra {
+			add(sid)
+		}
+		return ids
+	}
+	establishedAntigravityBinding := func(authID, boundProvider string, extra ...string) bool {
+		if !isAG || statelessAGControl || s.cache == nil || authID == "" || !isAntigravityBindingProvider(boundProvider) {
+			return false
+		}
+		return s.cache.bindingEstablished(authID, sessionBindingProbeIDs(extra...)...)
+	}
 	commitAdvisorBinding := func(
 		proposed *Auth,
 		expectedAuthID string,
@@ -2280,7 +2305,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID && errReserve == nil && picked != nil)
 				return picked, errReserve
 			}
-			if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
+			establishedExisting := establishedAntigravityBinding(existing.authID, existing.provider)
+			if s.rebindNeverForModel(model) || (isAG && isAntigravityBindingProvider(existing.provider) && ((existingXA && !existingAliasOnly) || establishedExisting)) {
 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, s.now())
 				entry.Infof("session-affinity: concurrent binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
 				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
@@ -2349,6 +2375,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			}
 		}
+		strictEstablishedCached := establishedAntigravityBinding(cachedAuthID, cachedProvider)
 		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly && isAntigravityBindingProvider(cachedProvider)) {
 			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
@@ -2376,6 +2403,12 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		if auth == nil {
 			return nil, nil
+		}
+		if strictEstablishedCached && canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "antigravity" && auth.ID != cachedAuthID {
+			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
+			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
+			entry.Infof("session-affinity: cache hit but bound auth unavailable, refusing cross-account Antigravity failover | session=%s bound_auth=%s attempted_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, errBound.Code, provider, model)
+			return nil, errBound
 		}
 		if preserveBinding {
 			crossAccount := cachedCrossAccount || auth.ID != cachedAuthID
@@ -2519,7 +2552,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					}
 				}
 			}
-			if !isSubagent && !isFork && (s.rebindNeverForModel(model) || (isAG && fallbackXA && !fallbackAffinityOnly && isAntigravityBindingProvider(fallbackProvider))) {
+			establishedFallback := establishedAntigravityBinding(cachedAuthID, fallbackProvider, fallbackKey)
+			if !isSubagent && !isFork && (s.rebindNeverForModel(model) || (isAG && isAntigravityBindingProvider(fallbackProvider) && ((fallbackXA && !fallbackAffinityOnly) || establishedFallback))) {
 				bind(cachedAuthID, false, fallbackXA, fallbackProvider)
 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
 				entry.Infof("session-affinity: fallback cache hit but bound auth unavailable, refusing failover | session=%s fallback=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, errBound.Code, provider, model)
@@ -2576,7 +2610,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			picked, errAdopt := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
 			return picked, true, errAdopt
 		}
-		if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
+		establishedExisting := establishedAntigravityBinding(existing.authID, existing.provider)
+		if s.rebindNeverForModel(model) || (isAG && isAntigravityBindingProvider(existing.provider) && ((existingXA && !existingAliasOnly) || establishedExisting)) {
 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, nowCheck)
 			entry.Infof("session-affinity: concurrent binding auth unavailable after restore lookup, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
 			return nil, true, errBound
@@ -2685,6 +2720,20 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 								bound, existing, concurrent, commitEpoch := tryBindIfUnchangedWithEpoch(picked.ID, crossAccount, 0, nil, agProviders, preferExactModel)
 								if !concurrent {
 									if bound {
+										if s.cache != nil {
+											probe := sessionBindingProbeIDs()
+											if cacheKey != "" {
+												probe = append(probe, cacheKey)
+											}
+											if canonicalCacheKey != "" {
+												probe = append(probe, canonicalCacheKey)
+											}
+											probe = append(probe, aliasKeys...)
+											if fallbackKey != "" {
+												probe = append(probe, fallbackKey)
+											}
+											s.cache.markBindingEstablished(picked.ID, probe...)
+										}
 										if crossAccount {
 											if opts.Metadata != nil {
 												opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
@@ -3048,6 +3097,18 @@ func isAntigravityBindingProvider(boundProvider string) bool {
 	default:
 		return false
 	}
+}
+
+// isAntigravityStatelessControlRequest reports whether a request is a
+// native-ingress Antigravity control-plane call without conversation session
+// or trajectory identity. Those calls may move to another healthy credential,
+// while conversation-bound sessions must not silently migrate accounts.
+func isAntigravityStatelessControlRequest(provider string, metadata map[string]any) bool {
+	if len(metadata) == 0 || canonicalSchedulingProvider(provider) != "antigravity" {
+		return false
+	}
+	flag, _ := metadata[cliproxyexecutor.AntigravityStatelessControlMetadataKey].(bool)
+	return flag
 }
 
 func (s *SessionAffinitySelector) explicitAffinityBinding(sessionID, key, callerScope string, agProviders map[string]struct{}, refresh bool, preferExactModel bool) (string, []string, string, string, bool, bool) {
@@ -4438,6 +4499,25 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 		}
 		aliasIDs = mergeSessionAliases(aliasIDs, bounded)
 		aliasKeys = mergeSessionAliases(aliasKeys, sessionAffinityCacheKey(ns, bounded, nsModel, callerScope))
+	}
+	if !res.Success && canonicalSchedulingProvider(ns) == "antigravity" && !isAntigravityStatelessControlRequest(ns, res.Options.Metadata) {
+		probe := make([]string, 0, 3+len(aliasIDs))
+		if primaryID != "" {
+			probe = append(probe, primaryID)
+		}
+		if fallbackID != "" {
+			probe = append(probe, fallbackID)
+		}
+		probe = append(probe, aliasIDs...)
+		if canonicalMeta := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey); canonicalMeta != "" {
+			probe = append(probe, cliproxysession.BoundSessionIdentity(canonicalMeta))
+		}
+		if s.cache.bindingEstablished(res.AuthID, probe...) {
+			// An established Antigravity conversation must stay on its bound
+			// credential; keep the binding intact so a quota/auth error cannot
+			// move the trajectory to a different account.
+			return nil, false
+		}
 	}
 	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 	var fallbackKey string
