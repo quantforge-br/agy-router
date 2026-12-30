@@ -475,7 +475,7 @@ func antigravityUTLSCertificates(certs []tls.Certificate) []utls.Certificate {
 	return out
 }
 
-// antigravityTLSClientHelloSpec matches the official agy 1.6.4 ClientHello
+// antigravityTLSClientHelloSpec matches the official agy 1.6.4/1.6.5 ClientHello
 // wire profile captured from the Go 1.28 internal toolchain: cipher/extension
 // ordering, supported groups, signature-algorithm order and ECH GREASE
 // extension shape match the native client while retaining standard certificate

@@ -230,8 +230,8 @@ func TestNativeIngressForwardsRawRequestWithProfileHeaders(t *testing.T) {
 		"X-Agy-Ingress-Key": "ingress-secret",
 		"Content-Type":      "application/json",
 		"Authorization":     "Bearer local-cli-token",
-		"X-Agy-CLI-Version": "1.6.4",
-		"X-Agy-CLI-Cl":      "1051926885",
+		"X-Agy-CLI-Version": "1.6.5",
+		"X-Agy-CLI-Cl":      "1054234221",
 		"Connection":        "close",
 	})
 	body, _ := io.ReadAll(resp.Body)
@@ -1359,6 +1359,7 @@ func TestNativeIngressRoutesEachReleaseToItsOwnAccounts(t *testing.T) {
 	cfg := ingressConfig(upstream.URL)
 	accounts := map[string]string{
 		antigravity.PreviousApprovedCLIVersion: "auth-previous",
+		antigravity.RetainedApprovedCLIVersion: "auth-retained",
 		antigravity.ApprovedCLIVersion:         "auth-current",
 	}
 	auths := make([]*coreauth.Auth, 0, len(accounts))
@@ -1440,6 +1441,8 @@ func TestNativeIngressKeepsClientSessionRPCsOnOneAccount(t *testing.T) {
 		{"/v1internal:streamGenerateContent", `{"model":"gemini-helium-high","request":{"sessionId":"sess-1","labels":{"cascade_id":"cascade-1","trajectory_id":"traj-1"}}}`},
 		{"/v1internal:writeTrajectoryAcls", `{"trajectoryId":"traj-1"}`},
 		{"/v1internal:recordTrajectoryAnalytics", `{"trajectory":{"trajectoryId":"traj-1"},"metadata":{}}`},
+		{"/v1internal:generateVideo", `{"model":"veo-3","prompt":"test"}`},
+		{"/v1internal:getVideoOperation", `{"operation":"operations/1"}`},
 	}
 	for _, step := range steps {
 		status, account := postIngress(t, router, step.path, clientID, step.body)

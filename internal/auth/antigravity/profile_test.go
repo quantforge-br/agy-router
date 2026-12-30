@@ -32,7 +32,7 @@ func TestNewClientProfileIsValidUniqueAndMatchesOfficialUA(t *testing.T) {
 	if first.OAuthClient != OAuthClientUnified || second.OAuthClient != OAuthClientConsumer {
 		t.Fatalf("oauth_client = %q/%q", first.OAuthClient, second.OAuthClient)
 	}
-	const wantUA = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
+	const wantUA = "antigravity/cli/1.6.5 (aidev_client; os_type=linux; arch=amd64; cl=1054234221; auth_method=consumer)"
 	if got := first.UserAgent(); got != wantUA {
 		t.Fatalf("UserAgent = %q, want %q", got, wantUA)
 	}
@@ -128,9 +128,20 @@ func TestClientProfileWithReleasePreservesDeviceIdentity(t *testing.T) {
 	if errValidate := previous.Validate(); errValidate != nil {
 		t.Fatalf("previous release must stay approved: %v", errValidate)
 	}
-	const previousUA = "antigravity/cli/1.6.3 (aidev_client; os_type=linux; arch=amd64; cl=1050865876; auth_method=consumer)"
+	const previousUA = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
 	if got := previous.UserAgent(); got != previousUA {
 		t.Fatalf("previous UserAgent = %q, want %q", got, previousUA)
+	}
+	retained, errRetained := current.WithRelease(RetainedApprovedCLIVersion, created)
+	if errRetained != nil {
+		t.Fatalf("WithRelease(retained): %v", errRetained)
+	}
+	if errValidate := retained.Validate(); errValidate != nil {
+		t.Fatalf("retained release must stay approved: %v", errValidate)
+	}
+	const retainedUA = "antigravity/cli/1.6.3 (aidev_client; os_type=linux; arch=amd64; cl=1050865876; auth_method=consumer)"
+	if got := retained.UserAgent(); got != retainedUA {
+		t.Fatalf("retained UserAgent = %q, want %q", got, retainedUA)
 	}
 
 	migrated, errMigrate := previous.WithRelease(ApprovedCLIVersion, upgraded)
@@ -147,6 +158,13 @@ func TestClientProfileWithReleasePreservesDeviceIdentity(t *testing.T) {
 	want.UpdatedAt = upgraded.Format(time.RFC3339)
 	if migrated != want {
 		t.Fatalf("migration changed device identity:\n got %+v\nwant %+v", migrated, want)
+	}
+	migratedRetained, errMigrateRetained := retained.WithRelease(ApprovedCLIVersion, upgraded)
+	if errMigrateRetained != nil {
+		t.Fatalf("WithRelease(current) from retained: %v", errMigrateRetained)
+	}
+	if migratedRetained != want {
+		t.Fatalf("retained migration changed device identity:\n got %+v\nwant %+v", migratedRetained, want)
 	}
 }
 
@@ -174,10 +192,14 @@ func TestClientProfileValidateRejectsMixedReleaseIdentity(t *testing.T) {
 	previousWithCurrentDigest := profile
 	previousWithCurrentDigest.CLIVersion = PreviousApprovedCLIVersion
 	previousWithCurrentDigest.CL = PreviousApprovedCLIChangelist
+	retainedWithCurrentDigest := profile
+	retainedWithCurrentDigest.CLIVersion = RetainedApprovedCLIVersion
+	retainedWithCurrentDigest.CL = RetainedApprovedCLIChangelist
 	for name, candidate := range map[string]ClientProfile{
 		"current release with previous digest":     mixedDigest,
 		"current release with previous changelist": mixedChangelist,
 		"previous release with current digest":     previousWithCurrentDigest,
+		"retained release with current digest":     retainedWithCurrentDigest,
 	} {
 		if errValidate := candidate.Validate(); errValidate == nil {
 			t.Fatalf("%s accepted", name)

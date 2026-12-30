@@ -14,7 +14,7 @@ import (
 
 // antigravityTLSFingerprint selects a deterministic ClientHello permutation for
 // one account. The permutation changes only the ordering of capabilities that
-// the native agy 1.6.4 profile advertises; cipher suites, extensions, curves and
+// the native agy 1.6.x profile advertises; cipher suites, extensions, curves and
 // signature algorithms stay identical, so the handshake remains native-shaped
 // while each account gets a distinguishable JA3/JA4 fingerprint. JA4 ignores
 // cipher/extension ordering but includes signature-algorithm order, so
