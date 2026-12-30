@@ -32,6 +32,35 @@ ingress:
 defaults in addition to the explicit deployment values. `ingress.pool` is an
 allow-list: only listed IDs/files may serve native ingress.
 
+Applied in the Dokploy `APP_CONFIG_B64` on 2026-12-30 12:52 -03:00 (deployment
+`ypzpqnyQTT9oZRTzvp2Yx`, commit `a31974199`): explicit 20-account
+`ingress.pool`, `routing.session-affinity-ttl: "24h"`,
+`antigravity.require-inference-verification: true`,
+`ingress.max-concurrent-account: 2`, `ingress.min-interval: "1s"`. Management
+`GET /v8/management/config` confirmed the 20 pool entries with the excluded
+hashes absent, the TTL and the safety flags; the startup warnings for
+`ingress.pool` and short `session-affinity-ttl` no longer appear.
+
+## CLI 1.6.6 profile migration state
+
+The router approves `linux/amd64` 1.6.6 as the default profile tuple (plus
+`darwin/arm64` and `windows/amd64` 1.6.6); 1.6.5, 1.6.4 and 1.6.3 stay approved
+for existing accounts and rollback. The source shim pin
+(`agy-shim/config/agy-pin.json`) names 1.6.6. Production runtime is still 1.6.5:
+`~/.local/bin/agy` and the installed shim/user pin
+(`~/.config/agy-shim/agy-pin.json`) remain 1.6.5, and all 23 stored profiles are
+`linux/amd64` 1.6.5. Because pin assertion headers require the selected account
+profile to match the shim pin, update the runtime pin and migrate account
+profiles together:
+
+1. after the TOS pause, migrate selected accounts with
+   `POST /v8/management/credentials/migrate-profiles` (installation IDs
+   preserved; see `antigravity-profile-diversity.md`), verifying each account;
+2. install and pin the official 1.6.6 `linux/amd64` binary
+   (sha256 `3684c5b1a287ba1e859959dfc8b3e5a395464a5f9e90e18ebcae9c130d75a770`)
+   and update the user pin;
+3. run `agy-shim doctor --probe-ingress` before serving traffic.
+
 ## Ingress pool policy (P0.3)
 
 - Keep the pool list explicit in `APP_CONFIG_B64`. It excludes the local `agy`
