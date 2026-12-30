@@ -44,6 +44,12 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	if opts == nil {
 		opts = &LoginOptions{}
 	}
+	if opts.Prompt == nil {
+		return nil, fmt.Errorf("antigravity: native OAuth callback requires LoginOptions.Prompt to submit the authorization code or callback URL")
+	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return nil, errCtx
+	}
 
 	authSvc := antigravity.NewAntigravityAuth(cfg, nil)
 	authSvc.SetUserAgent(antigravity.DefaultCLIShortUserAgent())
@@ -74,10 +80,9 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		fmt.Printf("Visit the following URL to continue authentication:\n%s\n", authURL)
 	}
 
-	if opts.Prompt == nil {
-		return nil, fmt.Errorf("antigravity: native OAuth callback requires LoginOptions.Prompt to submit the authorization code or callback URL")
+	if errCtx := ctx.Err(); errCtx != nil {
+		return nil, errCtx
 	}
-
 	fmt.Println("Waiting for antigravity authentication callback...")
 	timeoutTimer := time.NewTimer(5 * time.Minute)
 	defer timeoutTimer.Stop()
@@ -93,18 +98,9 @@ waitForCallback:
 		case input := <-manualInputCh:
 			manualInputCh = nil
 			manualInputErrCh = nil
-			trimmed := strings.TrimSpace(input)
-			parsed, errParse := misc.ParseOAuthCallback(trimmed)
+			parsed, errParse := parseAntigravityPromptInput(input)
 			if errParse != nil {
-				if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n=:/?#") {
-					return nil, errParse
-				}
-				// Native agy accepts a bare authorization code from the prompt.
-				parsed = &misc.OAuthCallback{Code: trimmed}
-			}
-			if parsed == nil {
-				manualInputCh, manualInputErrCh = misc.AsyncPrompt(opts.Prompt, promptText)
-				continue
+				return nil, errParse
 			}
 			cbRes = callbackResult{Code: parsed.Code, State: parsed.State, Error: parsed.Error}
 			break waitForCallback
@@ -126,6 +122,43 @@ waitForCallback:
 	}
 
 	return completeAntigravityUnifiedLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
+}
+
+// parseAntigravityPromptInput accepts either a full callback URL or a bare
+// Google authorization code (for example 4/0A...). Hostname/path-like strings
+// without a scheme are rejected instead of being mistaken for a code.
+func parseAntigravityPromptInput(input string) (*misc.OAuthCallback, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return nil, fmt.Errorf("antigravity: missing authorization code")
+	}
+	parsed, errParse := misc.ParseOAuthCallback(trimmed)
+	if errParse == nil {
+		return parsed, nil
+	}
+	if looksLikeBareAuthorizationCode(trimmed) {
+		return &misc.OAuthCallback{Code: trimmed}, nil
+	}
+	return nil, errParse
+}
+
+func looksLikeBareAuthorizationCode(value string) bool {
+	if strings.ContainsAny(value, " \t\r\n=?#:") {
+		return false
+	}
+	slash := strings.IndexByte(value, '/')
+	if slash < 0 {
+		return true
+	}
+	if slash == 0 || slash == len(value)-1 {
+		return false
+	}
+	for _, r := range value[:slash] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func closeAntigravityCallbackServer(srv *http.Server) {

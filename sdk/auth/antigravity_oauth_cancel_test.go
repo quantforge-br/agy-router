@@ -174,3 +174,45 @@ func TestAntigravityLoginRespectsContextCancel(t *testing.T) {
 		t.Fatalf("AntigravityAuthenticator.Login did not return after context cancellation")
 	}
 }
+
+func TestParseAntigravityPromptInput(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		wantCode  string
+		wantState string
+		wantErr   bool
+	}{
+		{name: "bare google code", input: "4/0A-deadbeef_123", wantCode: "4/0A-deadbeef_123"},
+		{name: "bare token", input: "code-123", wantCode: "code-123"},
+		{name: "native callback URL", input: "https://antigravity.google/oauth-callback?state=s1&code=4/0A-token", wantCode: "4/0A-token", wantState: "s1"},
+		{name: "query string", input: "?state=s1&code=4/0A-token", wantCode: "4/0A-token", wantState: "s1"},
+		{name: "blank", input: "   ", wantErr: true},
+		{name: "malformed host path", input: "antigravity.google/oauth-callback", wantErr: true},
+		{name: "callback URL without code", input: "https://antigravity.google/oauth-callback?state=s1", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, errParse := parseAntigravityPromptInput(tc.input)
+			if tc.wantErr {
+				if errParse == nil {
+					t.Fatalf("parseAntigravityPromptInput(%q) = %+v, want error", tc.input, parsed)
+				}
+				return
+			}
+			if errParse != nil {
+				t.Fatalf("parseAntigravityPromptInput(%q) error: %v", tc.input, errParse)
+			}
+			if parsed.Code != tc.wantCode || parsed.State != tc.wantState {
+				t.Fatalf("parseAntigravityPromptInput(%q) = code %q state %q, want %q/%q", tc.input, parsed.Code, parsed.State, tc.wantCode, tc.wantState)
+			}
+		})
+	}
+}
+
+func TestAntigravityLoginRejectsNilPromptBeforeBrowserFlow(t *testing.T) {
+	_, errLogin := AntigravityAuthenticator{}.Login(context.Background(), &config.Config{}, &LoginOptions{NoBrowser: true})
+	if errLogin == nil || !strings.Contains(errLogin.Error(), "LoginOptions.Prompt") {
+		t.Fatalf("Login(nil prompt) error = %v, want early prompt validation error", errLogin)
+	}
+}
