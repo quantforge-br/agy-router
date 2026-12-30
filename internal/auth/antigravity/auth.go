@@ -1190,7 +1190,7 @@ func (o *AntigravityAuth) BuildAuthURL(state, redirectURI string) string {
 // is non-empty, it attaches PKCE S256 parameters (code_challenge and code_challenge_method=S256).
 func (o *AntigravityAuth) BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = NativeCallbackURI
+		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
 	}
 	return buildAntigravityAuthURL(ClientID, strings.Join(Scopes, " "), state, redirectURI, codeChallenge)
 }
@@ -1254,10 +1254,17 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 	}
 	token.OAuthClient = OAuthClientUnified
 	if refreshToken := strings.TrimSpace(token.RefreshToken); refreshToken != "" {
-		if _, errRefresh := o.refreshUnifiedToken(ctx, refreshToken, UnifiedRefreshScope); errRefresh != nil {
+		first, errRefresh := o.refreshUnifiedToken(ctx, refreshToken, UnifiedRefreshScope)
+		if errRefresh != nil {
 			return nil, errRefresh
 		}
-		refreshed, errRefresh := o.refreshUnifiedToken(ctx, refreshToken, UnifiedAICodeRefreshScope)
+		if first == nil || strings.TrimSpace(first.AccessToken) == "" {
+			return nil, fmt.Errorf("antigravity unified token refresh: returned empty access token")
+		}
+		if rotated := strings.TrimSpace(first.RefreshToken); rotated != "" {
+			token.RefreshToken = rotated
+		}
+		refreshed, errRefresh := o.refreshUnifiedToken(ctx, token.RefreshToken, UnifiedAICodeRefreshScope)
 		if errRefresh != nil {
 			return nil, errRefresh
 		}
@@ -1276,6 +1283,11 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 		}
 		if strings.TrimSpace(refreshed.Scope) != "" {
 			token.Scope = refreshed.Scope
+		} else {
+			// OAuth permits a refresh response to omit scope when it matches
+			// the requested scope. Preserve the full native scope here instead
+			// of keeping the narrow code-exchange scope.
+			token.Scope = UnifiedAICodeRefreshScope
 		}
 	}
 	o.SetAccountTrack(AccountTrackConsumer)
@@ -1354,6 +1366,41 @@ func (o *AntigravityAuth) postOAuthTokenForm(ctx context.Context, data url.Value
 		return nil, fmt.Errorf("%s: invalid token response", opName)
 	}
 	return &token, nil
+}
+
+// LoginOptionalTimeout is the maximum time spent on one best-effort login
+// lookup so it cannot consume the budget reserved for required verification.
+const LoginOptionalTimeout = 5 * time.Second
+
+// loginOptionalMinimumRemaining is the deadline margin below which optional
+// login lookups are skipped to keep time for identity and project checks.
+const loginOptionalMinimumRemaining = 10 * time.Second
+
+// LoginOptionalContext returns a short child context for best-effort
+// login-time lookups. ok is false when the caller's remaining deadline cannot
+// spare time for optional work or the context is already done.
+func LoginOptionalContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ctx, func() {}, false
+	}
+	timeout := LoginOptionalTimeout
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		remaining := time.Until(deadline)
+		if remaining < loginOptionalMinimumRemaining {
+			return ctx, func() {}, false
+		}
+		if quarter := remaining / 4; quarter < timeout {
+			timeout = quarter
+		}
+		if timeout < time.Second {
+			return ctx, func() {}, false
+		}
+	}
+	child, cancel := context.WithTimeout(ctx, timeout)
+	return child, cancel, true
 }
 
 // FetchLoginLicenses performs the native login-time license lookup on the

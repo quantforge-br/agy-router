@@ -25,8 +25,9 @@ func TestAntigravityConstantsAndURLBuilder(t *testing.T) {
 
 	expectedDefaultURI := "https://antigravity.google/oauth-callback"
 	if got := auth.AntigravityDefaultCallbackURI(); got != expectedDefaultURI {
-		t.Fatalf("expected default callback URI %q, got %q", expectedDefaultURI, got)
+		t.Fatalf("expected Unified default callback URI %q, got %q", expectedDefaultURI, got)
 	}
+	expectedLegacyURI := "http://localhost:51121/auth/callback"
 
 	// Test with custom redirect URI
 	customURI := "https://admin.example.com/oauth/antigravity/callback"
@@ -61,8 +62,8 @@ func TestAntigravityConstantsAndURLBuilder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to parse auth URL: %v", err)
 	}
-	if parsedDefault.Query().Get("redirect_uri") != expectedDefaultURI {
-		t.Fatalf("expected default redirect URI fallback, got %q", parsedDefault.Query().Get("redirect_uri"))
+	if parsedDefault.Query().Get("redirect_uri") != expectedLegacyURI {
+		t.Fatalf("expected legacy default redirect URI %q, got %q", expectedLegacyURI, parsedDefault.Query().Get("redirect_uri"))
 	}
 }
 
@@ -253,7 +254,7 @@ func TestExchangeAntigravityCodeDefaultRedirectAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExchangeAntigravityCode error: %v", err)
 	}
-	expectedRedirect := url.QueryEscape(auth.AntigravityDefaultCallbackURI())
+	expectedRedirect := url.QueryEscape("http://localhost:51121/auth/callback")
 	if !strings.Contains(capturedBody, expectedRedirect) {
 		t.Fatalf("expected default redirect %q in body: %s", expectedRedirect, capturedBody)
 	}

@@ -28,8 +28,14 @@ func InstallOrderedTLS(transport *http.Transport) bool {
 	}
 	dialContext := transport.DialContext
 	if dialContext == nil {
-		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-		dialContext = dialer.DialContext
+		if dial := transport.Dial; dial != nil {
+			dialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return dial(network, addr)
+			}
+		} else {
+			dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+			dialContext = dialer.DialContext
+		}
 	}
 	handshakeTimeout := transport.TLSHandshakeTimeout
 	if handshakeTimeout <= 0 {
@@ -110,12 +116,15 @@ func UTLSConfig(cfg *tls.Config) (*utls.Config, bool) {
 		cfg.EncryptedClientHelloRejectionVerify != nil ||
 		cfg.MinVersion != 0 ||
 		cfg.MaxVersion != 0 ||
-		len(cfg.CipherSuites) > 0 ||
+		cfg.CipherSuites != nil ||
 		len(cfg.CurvePreferences) > 0 ||
 		len(cfg.NameToCertificate) > 0 ||
 		cfg.GetCertificate != nil ||
 		cfg.GetConfigForClient != nil ||
-		cfg.GetEncryptedClientHelloKeys != nil {
+		cfg.GetEncryptedClientHelloKeys != nil ||
+		cfg.VerifyConnection != nil {
+		// uTLS cannot faithfully expose crypto/tls's private keying-material
+		// exporter or all connection-state fields to a VerifyConnection callback.
 		return nil, false
 	}
 	out := &utls.Config{
@@ -131,12 +140,6 @@ func UTLSConfig(cfg *tls.Config) (*utls.Config, bool) {
 		KeyLogWriter:           cfg.KeyLogWriter,
 		MinVersion:             utls.VersionTLS12,
 		MaxVersion:             utls.VersionTLS13,
-	}
-	if cfg.VerifyConnection != nil {
-		verifyConnection := cfg.VerifyConnection
-		out.VerifyConnection = func(state utls.ConnectionState) error {
-			return verifyConnection(UTLSConnectionState(state))
-		}
 	}
 	return out, true
 }

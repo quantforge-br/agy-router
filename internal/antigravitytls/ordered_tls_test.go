@@ -3,6 +3,7 @@ package antigravitytls
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"testing"
@@ -65,8 +66,31 @@ func TestUTLSConfigRejectsUnsupportedFields(t *testing.T) {
 	if _, ok := UTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}); ok {
 		t.Fatal("UTLSConfig accepted an explicit version constraint")
 	}
+	if _, ok := UTLSConfig(&tls.Config{CipherSuites: []uint16{}}); ok {
+		t.Fatal("UTLSConfig accepted a non-nil empty cipher suite list")
+	}
+	if _, ok := UTLSConfig(&tls.Config{VerifyConnection: func(tls.ConnectionState) error { return nil }}); ok {
+		t.Fatal("UTLSConfig accepted a VerifyConnection callback")
+	}
 	cfg, ok := UTLSConfig(&tls.Config{ServerName: "daily-cloudcode-pa.googleapis.com"})
 	if !ok || cfg.ServerName != "daily-cloudcode-pa.googleapis.com" {
 		t.Fatalf("UTLSConfig() = (%v, %v), want converted config", cfg, ok)
+	}
+}
+
+func TestInstallOrderedTLSHonorsLegacyDial(t *testing.T) {
+	var dialed bool
+	transport := &http.Transport{
+		Dial: func(string, string) (net.Conn, error) {
+			dialed = true
+			return nil, errors.New("legacy dial called")
+		},
+	}
+	if !InstallOrderedTLS(transport) {
+		t.Fatal("InstallOrderedTLS() = false, want installed")
+	}
+	_, errDial := transport.DialTLSContext(context.Background(), "tcp", "example.com:443")
+	if !dialed || errDial == nil {
+		t.Fatalf("DialTLSContext() = %v, legacy dialed=%v; want legacy Dial error", errDial, dialed)
 	}
 }

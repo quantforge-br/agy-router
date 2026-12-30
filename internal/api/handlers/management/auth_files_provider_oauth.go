@@ -1022,8 +1022,12 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 	accessToken := strings.TrimSpace(token.AccessToken)
 	onboarding, _ := authSvc.(antigravityLoginOnboardingService)
 	if onboarding != nil {
-		if errLicenses := onboarding.FetchLoginLicenses(credentialCtx, accessToken); errLicenses != nil {
-			log.Warnf("antigravity login: license lookup failed: %s", redactSessionProxyInString(errLicenses.Error(), sessionProxyURL))
+		if optCtx, cancel, ok := antigravity.LoginOptionalContext(credentialCtx); ok {
+			errLicenses := onboarding.FetchLoginLicenses(optCtx, accessToken)
+			cancel()
+			if errLicenses != nil {
+				log.Warnf("antigravity login: license lookup failed: %s", redactSessionProxyInString(errLicenses.Error(), sessionProxyURL))
+			}
 		}
 	}
 	email, subject, errIdentity := service.FetchLoginIdentity(credentialCtx, accessToken)
@@ -1037,8 +1041,12 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		return
 	}
 	if onboarding != nil {
-		if errModels := onboarding.FetchLoginAvailableModels(credentialCtx, accessToken, project.ID); errModels != nil {
-			log.Warnf("antigravity login: model catalog lookup failed: %s", redactSessionProxyInString(errModels.Error(), sessionProxyURL))
+		if optCtx, cancel, ok := antigravity.LoginOptionalContext(credentialCtx); ok {
+			errModels := onboarding.FetchLoginAvailableModels(optCtx, accessToken, project.ID)
+			cancel()
+			if errModels != nil {
+				log.Warnf("antigravity login: model catalog lookup failed: %s", redactSessionProxyInString(errModels.Error(), sessionProxyURL))
+			}
 		}
 	}
 	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)

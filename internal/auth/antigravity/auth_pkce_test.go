@@ -3,11 +3,13 @@ package antigravity
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/base64"
 )
@@ -121,10 +123,8 @@ func TestAntigravityAuthURLAndExchangePKCES256(t *testing.T) {
 	if got := legacyURL.Query().Get("code_challenge_method"); got != "" {
 		t.Fatalf("legacy BuildAuthURL code_challenge_method = %q, want empty", got)
 	}
-	if got := legacyURL.Query().Get("redirect_uri"); got != NativeCallbackURI {
-		// The custom redirectURI is not used by BuildAuthURL; its default is the
-		// native callback registered for the official Unified client.
-		t.Fatalf("legacy BuildAuthURL default redirect_uri = %q, want %q", got, NativeCallbackURI)
+	if got := legacyURL.Query().Get("redirect_uri"); got != redirectURI {
+		t.Fatalf("legacy BuildAuthURL default redirect_uri = %q, want %q", got, redirectURI)
 	}
 
 	var capturedForm url.Values
@@ -320,6 +320,70 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 	}
 	if got := legacyReq.Header.Get(AccountTrackHeader); got != "" {
 		t.Fatalf("legacy probe unexpectedly set %s = %q", AccountTrackHeader, got)
+	}
+}
+
+func TestAntigravityUnifiedExchangeUsesRotatedRefreshTokenAndDefaultScope(t *testing.T) {
+	var forms []url.Values
+	client := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body, errRead := io.ReadAll(req.Body)
+			if errRead != nil {
+				return nil, errRead
+			}
+			form, errForm := url.ParseQuery(string(body))
+			if errForm != nil {
+				return nil, errForm
+			}
+			forms = append(forms, form)
+			switch len(forms) {
+			case 1:
+				return jsonResponse(`{"access_token":"narrow-at","refresh_token":"rt-original","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/flexible-api"}`), nil
+			case 2:
+				return jsonResponse(`{"access_token":"base-at","refresh_token":"rt-rotated","expires_in":3600,"token_type":"Bearer","scope":"` + UnifiedRefreshScope + `"}`), nil
+			case 3:
+				return jsonResponse(`{"access_token":"final-at","expires_in":3600,"token_type":"Bearer"}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected token call %d", len(forms))
+			}
+		}),
+	}
+	token, errEx := NewAntigravityAuth(nil, client).ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "code", NativeCallbackURI, "verifier")
+	if errEx != nil {
+		t.Fatalf("ExchangeUnifiedCodeForTokensWithPKCE() error: %v", errEx)
+	}
+	if len(forms) != 3 {
+		t.Fatalf("token calls = %d, want 3", len(forms))
+	}
+	if forms[1].Get("scope") != UnifiedRefreshScope || forms[2].Get("scope") != UnifiedAICodeRefreshScope {
+		t.Fatalf("refresh scopes = (%q, %q)", forms[1].Get("scope"), forms[2].Get("scope"))
+	}
+	if forms[2].Get("refresh_token") != "rt-rotated" {
+		t.Fatalf("second refresh token = %q, want rotated token", forms[2].Get("refresh_token"))
+	}
+	if token.RefreshToken != "rt-rotated" {
+		t.Fatalf("final refresh token = %q, want rt-rotated", token.RefreshToken)
+	}
+	if token.Scope != UnifiedAICodeRefreshScope {
+		t.Fatalf("final scope = %q, want %q when the refresh response omits scope", token.Scope, UnifiedAICodeRefreshScope)
+	}
+}
+
+func TestLoginOptionalContextSkipsNearDeadline(t *testing.T) {
+	parent, cancelParent := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelParent()
+	if _, _, ok := LoginOptionalContext(parent); ok {
+		t.Fatal("LoginOptionalContext() = ok near deadline, want skipped")
+	}
+	longParent, cancelLong := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelLong()
+	child, cancelChild, ok := LoginOptionalContext(longParent)
+	if !ok {
+		t.Fatal("LoginOptionalContext() = skipped with ample budget")
+	}
+	defer cancelChild()
+	if deadline, hasDeadline := child.Deadline(); !hasDeadline || time.Until(deadline) > LoginOptionalTimeout+time.Second {
+		t.Fatalf("optional child deadline too long or missing: %v %v", deadline, hasDeadline)
 	}
 }
 

@@ -321,8 +321,8 @@ func TestAntigravityTransportPreservesTLSVerificationCallbacks(t *testing.T) {
 			return nil
 		},
 	}
-	if _, ok := antigravityUTLSConfig(base.TLSClientConfig); !ok {
-		t.Fatal("standard verification-only TLS config should use the uTLS profile")
+	if _, ok := antigravityUTLSConfig(base.TLSClientConfig); ok {
+		t.Fatal("VerifyConnection must force the standard TLS fallback so the callback receives the real connection state")
 	}
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", base)
 	client := newAntigravityHTTPClient(ctx, nil, antigravityAuthWithIDAndProxy("tls-hooks", ""), 0)
