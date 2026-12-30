@@ -1,8 +1,9 @@
 # Antigravity telemetry isolation design (P0)
 
-Status: design proposal, not implemented. Date: 2026-12-30. No live Google
-requests were made while preparing this design (production TOS pause active
-until 2026-12-30 22:10:43 -03:00).
+Status: **Option A implemented** (2026-12-30) in `agy-router` and `agy-shim`;
+live Google validation remains gated by the production TOS pause until
+2026-12-30 22:10:43 -03:00. No live Google requests were made while preparing
+or implementing this design.
 
 ## Problem
 
@@ -91,26 +92,89 @@ Telemetry and generation then agree, but the host stops using the other pool
 accounts for generation; this is a single-account fallback rather than a
 multi-account solution.
 
-## Recommended plan
+## Implemented Option A (2026-12-30)
 
-1. Finish offline evidence: confirm `installation_id` persistence per HOME,
-   keyring/session storage, telemetry opt-out origin, `/log` cadence and
-   whether `/log` carries the access token account identity.
-2. Implement option A incrementally:
-   - add shim support for selecting a named local `agy` profile at launch,
-   - keep a per-profile `HOME`/XDG directory, proxy and platform tuple,
-   - ensure the router routes that profile's requests only to the matching
-     account (or trusts the profile's token), and
-   - write a startup check that profile tuple, proxy and telemetry identity
-     belong to the same account.
-3. Add deterministic tests with the offline mock upstream:
-   - all requests (including `/log`) from a profile use one account token and
-     installation ID,
-   - generation IDs equal telemetry IDs,
-   - two profiles never share installation ID, keyring entry or proxy.
-4. Only after the production TOS pause expires, run the 3-account canary from
-   `docs/agy-shim/05-test-plan.md`, capturing telemetry and generation IDs and
-   stopping on any 403/TOS signal.
+### Router side
+
+- `GET /v8/management/antigravity/sandboxes[?account_ref=<12hex>]` returns
+  eligible enabled ingress-pool account bundles: `account_ref`, access/refresh
+  tokens, expiry, OAuth client, project, per-account proxy, verification flag and
+  the account `client_profile`. Response is `Cache-Control: no-store`; errors do
+  not include response bodies.
+- `POST /v8/management/antigravity/sandboxes/credentials` accepts
+  `{account_ref, access_token, refresh_token, expires_at}` and updates the
+  matching enabled in-pool credential under the manager's mutation gate.
+  A newer router expiry is never overwritten by a delayed stale token; a
+  non-empty refresh token is adopted; ineligible/out-of-pool accounts are
+  rejected with `409`.
+- Native ingress honors the authenticated `X-Agy-Account-Ref` header. It
+  validates the 12-hex ref against an enabled in-pool Antigravity credential,
+  uses the selector's pinned-auth metadata, rejects selection drift, prohibits
+  failover to another account (including pacing) and rejects a trajectory owned
+  by a different account with `409`. A missing/unknown ref fails closed.
+- `internal/auth/antigravity.SandboxAccountRef(id)` derives the non-secret ref
+  from the credential ID (`sha256(id)[:6]` hex) so the sandbox never needs the
+  account filename/email.
+
+### Shim side
+
+- `agy-shim sandbox sync [--account REF]` fetches profiles from the management
+  API and writes `<profiles_dir>/<ref>/profile.json` plus the isolated
+  `home/.gemini/antigravity-cli/antigravity-oauth-token-unified` token file and
+  empty `-session` marker (files `0600`, directories `0700`). A newer local
+  token is kept and pushed back to the router; a failed push is reported as a
+  non-zero sync error while preserving the local credential.
+- `agy-shim sandbox list` shows local refs, `verified=` and token expiry only.
+- `agy-shim run --account REF` (or `sandbox.enabled`/`AGY_SHIM_ACCOUNT`) selects
+  an explicit profile or the least-recently-used locally verified profile,
+  refreshes it from the router when a management key is configured, and launches
+  `agy` with:
+  - `HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`/
+    `XDG_RUNTIME_DIR` inside the sandbox;
+  - `DBUS_SESSION_BUS_ADDRESS` removed so Linux agy bypasses the host Secret
+    Service keyring and uses the per-HOME token file (tested offline: the file
+    token is loaded, refreshed on expiry, written back, and used for both
+    `/v1internal` requests and `play.googleapis.com/log`);
+  - per-account `HTTP(S)_PROXY`/`ALL_PROXY` with loopback `NO_PROXY`;
+  - inherited ingress/management secrets and proxy/DBus variables stripped
+    (including values injected through `extra_env`).
+- The proxy sends `X-Agy-Account-Ref: <ref>` on every forwarded request,
+  stripping client-supplied values. After `agy` exits, shim syncs changed
+  tokens back to the router management API.
+- `installation_id` is seeded from the router `client_profile` when absent; agy
+  keeps it for the HOME.
+- Offline tests cover sync/filter validation, file permissions, token refresh
+  sync back, proxy/env isolation and the real `cmdRun` path (child HOME, DBus
+  strip, proxy, router account-ref header).
+
+### Operational state (2026-12-30)
+
+- Local shim config: `~/.config/agy-shim/config.json` has `sandbox.enabled=true`,
+  `profiles_dir=~/.local/share/agy-shim/sandboxes`,
+  `management_key_file=~/.config/agy-shim/management.key` (`0600`). Previous
+  config saved as `config.pre-sandbox.json`.
+- `agy-shim sandbox sync` fetched 20 eligible pool profiles; all 20 token files
+  are `0600` in `0700` directories; 2 profiles (`6802a418d6e1`,
+  `c05f7c682c45`) are `verified=yes` matching the router's
+  `inference_verified` state. No sandboxed inference was launched during the
+  TOS pause.
+
+### Still open
+
+- Live validation: after the TOS pause expires, run the 3-account canary from
+  `docs/agy-shim/05-test-plan.md` with one sandbox per account and confirm in
+  the offline-style capture that `/v1internal` generation and `/log` telemetry
+  carry the same account token/installation ID and expected proxy egress. Stop
+  on any 403/TOS signal.
+- Account choice is per `agy` process/session; router failover across accounts
+  inside one session is intentionally disabled in sandbox mode. Users choose
+  `--account`, set `sandbox.account`, or rely on least-recently-used verified
+  selection.
+- Legacy Consumer token sandboxes are unsupported (all production pool accounts
+  are unified); the shim rejects non-unified profiles during sync.
+- The telemetry opt-out origin and full `/log` schema remain unresolved; they
+  are no longer needed for cross-account correlation once each sandbox uses its
+  own account, but they remain useful for future parity work.
 
 ## Open questions
 

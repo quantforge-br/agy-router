@@ -113,10 +113,13 @@ native redirect.
 
 ## Remaining known gaps
 
-- Local `agy` telemetry (`play.googleapis.com/log`) still leaves the host
-  directly with the local CLI account while generation exits through pool
-  accounts. See `docs/antigravity-telemetry-isolation-design.md` (P0 design);
-  this is not closed by the OAuth/TLS changes.
+- Local `agy` telemetry (`play.googleapis.com/log`) in legacy mode still leaves
+  the host directly with the local CLI account while generation exits through
+  pool accounts. Per-account sandbox mode (see
+  `docs/antigravity-telemetry-isolation-design.md`) now pins each session to
+  one account with its own file-backed token/HOME and `X-Agy-Account-Ref`, so
+  generation and telemetry share the same account; live validation remains
+  pending after the TOS pause.
 - AICode `/v1alpha` probe paths and `X-Goog-Api-Client` remain dormant while
   `aicode-endpoint-mode` stays `v1internal` (production default).
 - darwin/arm64 and windows/amd64 tuples are approved statically but have no

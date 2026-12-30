@@ -118,13 +118,20 @@ traffic (`play.googleapis.com/log` with the local keyring account), while the
 local CLI account is excluded from `ingress.pool` and the router sends no
 telemetry.
 
-Parity-audit update (2026-12-30, agy 1.6.6): this split leaves a **critical**
-correlation gap. Authenticated `/log` payloads contain `installation_id` and
+Parity-audit update (2026-12-30, agy 1.6.6): this split left a **critical**
+correlation gap: authenticated `/log` payloads contain `installation_id` and
 the same `cascade_id` / `trajectory_id` / `root_cascade_id` / `sessionId`
 carried by the generation body forwarded to a pool account, while pool accounts
-emit no telemetry at all. The updated design and recommended per-account `agy`
-sandbox are in `docs/antigravity-telemetry-isolation-design.md`; P0 telemetry
-isolation remains open (not implemented by the P1 OAuth/TLS changes).
+emitted no telemetry.
+
+**P0 Option A implemented (2026-12-30):** each `agy` process can now run in an
+isolated per-account sandbox under `~/.local/share/agy-shim/sandboxes/<ref>/`
+with its own HOME, file-backed token (`0600`, DBus/keyring bypassed), account
+proxy and `X-Agy-Account-Ref` pin. The router exposes
+`GET/POST /v8/management/antigravity/sandboxes*` to sync profiles/tokens and
+pins native ingress selection to the referenced enabled in-pool account. See
+`docs/antigravity-telemetry-isolation-design.md` for details and operations.
+Live Google validation remains pending after the TOS pause.
 
 ## P1 OAuth/TLS parity rollout (2026-12-30)
 
@@ -145,6 +152,30 @@ isolation remains open (not implemented by the P1 OAuth/TLS changes).
   returned 0 findings.
 - Still open: P0 telemetry isolation (design only), live verification/canary
   after the TOS pause, and runtime capture for darwin/windows tuples.
+
+## P0 per-account sandbox rollout (2026-12-30)
+
+- Router commits: `ea32476d1` (sandbox account pin + management profile/credential
+  sync API) and `28d778f65` (OCR hardening: pinned metadata, selection-drift
+  rejection, trajectory owner recheck, stale-token freshness and pool check on
+  sync). Deployed `28d778f65` in deployment `O4ye81i3M0TFze0Z1pmeV` (done).
+- Shim commits: `58e2939` (sandbox profiles/token sync/env isolation),
+  `2880569` (cmdRun wiring, strict flag/URL/filter/size validation), `3233a49`
+  (OCR hardening and sync failure aggregation). Local binary installed from
+  `3233a49`.
+- Local state: `~/.config/agy-shim/config.json` enables sandbox with
+  `~/.config/agy-shim/management.key` (`0600`; previous config preserved as
+  `config.pre-sandbox.json` / `config.prev.json`). `agy-shim sandbox sync`
+  fetched 20 eligible pool profiles; 20 token files are `0600` under `0700`
+  dirs; 2 profiles report `verified=yes` (matching the 2 router
+  `inference_verified` accounts); 18 remain unverified until the post-pause
+  verification step.
+- OCR: router `ea32476d1` 4 findings and `28d778f65` 0 findings; shim `58e2939`
+  7 findings, `2880569` 5 findings, `3233a49` 0 findings. All fixed with tests;
+  full `go test ./...`/vet/build passed for both repos.
+- Not performed during the pause: no sandboxed inference/verification run; the
+  20 local sandbox profiles hold the current router tokens and will refresh via
+  the sandbox file and sync back on use.
 
 ## P3 account/proxy hygiene
 
