@@ -782,7 +782,7 @@ func TestNativeIngressPacingSharedWaitBudgetAcrossAccounts(t *testing.T) {
 	}
 }
 
-func TestNativeIngressPacingClaimHolderKeepsGlobalGate(t *testing.T) {
+func TestNativeIngressPacingClaimHolderDoesNotWaitOrInvertGateOrder(t *testing.T) {
 	startedRecord := make(chan struct{})
 	releaseRecord := make(chan struct{})
 	var recordHits atomic.Int32
@@ -818,33 +818,32 @@ func TestNativeIngressPacingClaimHolderKeepsGlobalGate(t *testing.T) {
 	}()
 	<-startedRecord
 
-	const body = `{"model":"gemini-helium-high","request":{"labels":{"trajectory_id":"claim-gate-traj","cascade_id":"claim-gate-cascade"}}}`
-	firstDone := make(chan int, 1)
+	ordinaryDone := make(chan int, 1)
 	go func() {
-		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(body), map[string]string{
+		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(`{}`), map[string]string{
 			"X-Agy-Ingress-Key": "ingress-secret",
 			"Content-Type":      "application/json",
 		})
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
-		firstDone <- resp.StatusCode
+		ordinaryDone <- resp.StatusCode
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		server.nativeIngressAccountLimiter.mu.Lock()
-		bucket := server.nativeIngressAccountLimiter.entries["auth-claim"]
-		waiting := bucket != nil && len(bucket.waiters) > 0
-		server.nativeIngressAccountLimiter.mu.Unlock()
+		server.nativeIngressPacingWaitGate.mu.Lock()
+		waiting := server.nativeIngressPacingWaitGate.active > 0
+		server.nativeIngressPacingWaitGate.mu.Unlock()
 		if waiting {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("claim holder never entered pacing wait")
+			t.Fatal("ordinary request never entered pacing wait")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	secondDone := make(chan int, 1)
+	const body = `{"model":"gemini-helium-high","request":{"labels":{"trajectory_id":"claim-gate-traj","cascade_id":"claim-gate-cascade"}}}`
+	claimDone := make(chan int, 1)
 	go func() {
 		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:generateContent", []byte(body), map[string]string{
 			"X-Agy-Ingress-Key": "ingress-secret",
@@ -852,18 +851,23 @@ func TestNativeIngressPacingClaimHolderKeepsGlobalGate(t *testing.T) {
 		})
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
-		secondDone <- resp.StatusCode
+		claimDone <- resp.StatusCode
 	}()
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case status := <-claimDone:
+		if status != http.StatusTooManyRequests {
+			t.Fatalf("claim holder status=%d, want immediate 429 while pacing is saturated", status)
+		}
+	case <-time.After(700 * time.Millisecond):
+		t.Fatal("claim holder blocked on pacing/global gate instead of returning 429")
+	}
+
 	close(releaseRecord)
 
 	if status := <-recordDone; status != http.StatusOK {
 		t.Fatalf("telemetry record status=%d, want 200", status)
 	}
-	if status := <-firstDone; status != http.StatusOK {
-		t.Fatalf("first trajectory request status=%d, want 200 without gate/claim deadlock", status)
-	}
-	if status := <-secondDone; status != http.StatusOK {
-		t.Fatalf("second trajectory request status=%d, want 200", status)
+	if status := <-ordinaryDone; status != http.StatusOK {
+		t.Fatalf("ordinary pacing waiter status=%d, want 200 after slot release", status)
 	}
 }

@@ -3,9 +3,11 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,8 +65,13 @@ func TestAntigravityClientRejectsCustomTLSDialers(t *testing.T) {
 }
 
 func TestAntigravityClientRejectsHTTPAndHTTPSProxies(t *testing.T) {
-	for _, proxyURL := range []string{"https://127.0.0.1:1", "http://127.0.0.1:1"} {
-		t.Run(proxyURL[:strings.Index(proxyURL, ":")], func(t *testing.T) {
+	for index, proxyURL := range []string{
+		"https://127.0.0.1:1",
+		"http://127.0.0.1:1",
+		"https:/127.0.0.1:1",
+		"http:/127.0.0.1:1",
+	} {
+		t.Run(fmt.Sprintf("%s-%d", proxyURL[:strings.Index(proxyURL, ":")], index), func(t *testing.T) {
 			client := newAntigravityHTTPClient(context.Background(), &config.Config{},
 				antigravityAuthWithIDAndProxy("proxy-parity-"+proxyURL[:5], proxyURL), 0)
 			req, errReq := http.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", strings.NewReader("{}"))
@@ -84,6 +91,36 @@ func TestAntigravityClientRejectsHTTPAndHTTPSProxies(t *testing.T) {
 				t.Fatalf("proxy rejection attempted network dialing (took %s)", elapsed)
 			}
 		})
+	}
+}
+
+func TestAntigravityTransportRejectsProxySelectionCallback(t *testing.T) {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = func(req *http.Request) (*url.URL, error) {
+		if strings.Contains(req.URL.Host, "proxied.example") {
+			return url.Parse("http://127.0.0.1:1")
+		}
+		return nil, nil
+	}
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(base))
+	client := newAntigravityHTTPClient(ctx, &config.Config{}, antigravityAuthWithIDAndProxy("proxy-callback-parity", ""), 0)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	proxiedReq, errReq := http.NewRequest(http.MethodPost, "https://proxied.example/v1internal:generateContent", strings.NewReader("{}"))
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	if proxyURL, errProxy := transport.Proxy(proxiedReq); errProxy == nil || !strings.Contains(errProxy.Error(), "parity unsupported") || proxyURL != nil {
+		t.Fatalf("proxied selection = (%v, %v), want parity rejection", proxyURL, errProxy)
+	}
+	directReq, errReq := http.NewRequest(http.MethodPost, "https://direct.example/v1internal:generateContent", strings.NewReader("{}"))
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	if proxyURL, errProxy := transport.Proxy(directReq); errProxy != nil || proxyURL != nil {
+		t.Fatalf("direct selection = (%v, %v), want (nil, nil)", proxyURL, errProxy)
 	}
 }
 

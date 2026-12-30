@@ -254,16 +254,15 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		if !errors.Is(errPace, errNativeIngressAccountPaced) {
 			return release, retryAfter, errPace, nil
 		}
-		wait := remainingWait()
-		if wait <= 0 {
+		if !allowGateRelease {
+			// A held first-owner claim must not wait for pacing: keeping the
+			// gate would block unrelated accounts and releasing it can invert
+			// lock order against ordinary pacing waiters. Let the caller
+			// release the claim and fail over or surface 429 immediately.
 			return release, retryAfter, errPace, nil
 		}
-		if !allowGateRelease {
-			// A held first-owner claim must not drop the global gate: a sibling
-			// request could otherwise take the gate and block on that claim,
-			// preventing this request from reacquiring the gate to complete.
-			release, retryAfter, errPace = s.nativeIngressAccountLimiter.acquire(
-				c.Request.Context(), accountID, maxConcurrentAccount, minInterval, wait)
+		wait := remainingWait()
+		if wait <= 0 {
 			return release, retryAfter, errPace, nil
 		}
 		if !s.nativeIngressPacingWaitGate.acquire(c.Request.Context(), nativeIngressPacingWaitLimit, 0) {

@@ -35,7 +35,10 @@ wrapped losslessly with the native ordered TLS and uTLS ClientHello, so
   proxy path installs its own `DialTLSContext`; and
 - any transport that supplies `DialTLS` or `DialTLSContext` (context-provided
   embedder mTLS transports, or a modified `http.DefaultTransport` inherited by
-  a proxy transport builder).
+  a proxy transport builder); and
+- any non-nil selection returned by a transport `Proxy` callback (including
+  `http.ProxyFromEnvironment`, so `HTTP_PROXY`/`HTTPS_PROXY` cannot silently
+  bypass ordered TLS for non-`NO_PROXY` hosts; direct selections still pass).
 
 The warning is logged once, and requests fail with
 `antigravity transport parity unsupported: custom TLS dialer or HTTP/HTTPS proxy bypasses native ordered TLS/ClientHello`.

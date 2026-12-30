@@ -318,6 +318,20 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	// Official agy offers ALPN http/1.1 (never h2) on Cloud Code, AICode and
 	// OAuth hosts.
 	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	if clone.Proxy != nil {
+		originalProxy := clone.Proxy
+		clone.Proxy = func(req *http.Request) (*url.URL, error) {
+			proxyURL, errProxy := originalProxy(req)
+			if errProxy != nil {
+				return nil, errProxy
+			}
+			if proxyURL != nil {
+				antigravityWarnCustomTLSDialer()
+				return nil, errAntigravityProxySelectionUnsupported
+			}
+			return nil, nil
+		}
+	}
 	installAntigravityOrderedTLS(clone)
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
@@ -440,8 +454,17 @@ func antigravityRejectCustomTLSDialer(client *http.Client, transport *http.Trans
 }
 
 func antigravityProxyTLSParityUnsupported(proxyURL string) bool {
-	setting, errParse := proxyutil.Parse(strings.TrimSpace(proxyURL))
+	trimmed := strings.TrimSpace(proxyURL)
+	setting, errParse := proxyutil.Parse(trimmed)
 	if errParse != nil || setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
+		fallback, errURL := url.Parse(trimmed)
+		if errURL != nil || fallback == nil {
+			return false
+		}
+		switch strings.ToLower(fallback.Scheme) {
+		case "http", "https":
+			return true
+		}
 		return false
 	}
 	switch strings.ToLower(setting.URL.Scheme) {
@@ -469,6 +492,7 @@ func (antigravityRejectedTLSDialerTransport) RoundTrip(req *http.Request) (*http
 }
 
 var errAntigravityProxyTLSParity = errors.New("antigravity proxy transport cannot preserve ordered TLS parity")
+var errAntigravityProxySelectionUnsupported = errors.New("antigravity transport parity unsupported: Proxy selection bypasses native ordered TLS/ClientHello; use a direct connection or a SOCKS5 credential proxy")
 
 // antigravityUTLSConfig converts a caller TLS configuration into the uTLS
 // equivalent. Fields that cannot be represented losslessly in uTLS (client
