@@ -51,6 +51,11 @@ type antigravityLoginOAuthService interface {
 	FetchLoginProject(context.Context, string) (antigravity.LoginProject, error)
 }
 
+type antigravityLoginOnboardingService interface {
+	FetchLoginLicenses(context.Context, string) error
+	FetchLoginAvailableModels(context.Context, string, string) error
+}
+
 type antigravityPKCEOAuthService interface {
 	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
 	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
@@ -776,7 +781,7 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	authSvc := newAntigravityOAuthService(cfg)
 	if setter, ok := authSvc.(interface{ SetUserAgent(string) }); ok {
-		setter.SetUserAgent(antigravity.DefaultCLIUserAgent())
+		setter.SetUserAgent(antigravity.DefaultCLIShortUserAgent())
 	}
 
 	state, errState := misc.GenerateRandomState()
@@ -807,7 +812,11 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		}
 	}
 
-	redirectURI := fmt.Sprintf("http://localhost:%d%s", antigravity.CallbackPort, antigravity.CallbackPath)
+	redirectURI := antigravity.NativeCallbackURI
+	if !v8Login {
+		// Legacy v0 flows keep the loopback callback forwarder unchanged.
+		redirectURI = fmt.Sprintf("http://localhost:%d%s", antigravity.CallbackPort, antigravity.CallbackPath)
+	}
 	var authURL string
 	switch {
 	case supportsUnified:
@@ -822,23 +831,21 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
 	bindOAuthSessionTarget(c, state, respPayload)
 
-	isWebUI := isWebUIRequest(c)
+	// The v8 native Unified redirect is https://antigravity.google/oauth-callback,
+	// so no local callback listener or forwarder is started; the host submits
+	// the resulting code through /oauth/callback. Legacy v0 flows keep the
+	// loopback forwarder below.
+	isWebUI := !v8Login && isWebUIRequest(c)
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/antigravity/callback")
 		if errTarget != nil {
-			if v8Login {
-				CancelOAuthSession(state)
-			}
 			log.WithError(errTarget).Error("failed to compute antigravity callback target")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
 		var errStart error
 		if forwarder, errStart = startCallbackForwarder(antigravity.CallbackPort, "antigravity", targetURL); errStart != nil {
-			if v8Login {
-				CancelOAuthSession(state)
-			}
 			log.WithError(errStart).Error("failed to start antigravity callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -849,7 +856,6 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		if isWebUI {
 			defer stopCallbackForwarderInstance(antigravity.CallbackPort, forwarder)
 		}
-
 		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-antigravity-%s.oauth", state))
 		if v8Login {
 			defer func() {
@@ -1014,6 +1020,12 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		return
 	}
 	accessToken := strings.TrimSpace(token.AccessToken)
+	onboarding, _ := authSvc.(antigravityLoginOnboardingService)
+	if onboarding != nil {
+		if errLicenses := onboarding.FetchLoginLicenses(credentialCtx, accessToken); errLicenses != nil {
+			log.Warnf("antigravity login: license lookup failed: %s", redactSessionProxyInString(errLicenses.Error(), sessionProxyURL))
+		}
+	}
 	email, subject, errIdentity := service.FetchLoginIdentity(credentialCtx, accessToken)
 	if errIdentity != nil {
 		SetOAuthSessionError(state, "Failed to verify Google account identity")
@@ -1023,6 +1035,11 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
 		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
 		return
+	}
+	if onboarding != nil {
+		if errModels := onboarding.FetchLoginAvailableModels(credentialCtx, accessToken, project.ID); errModels != nil {
+			log.Warnf("antigravity login: model catalog lookup failed: %s", redactSessionProxyInString(errModels.Error(), sessionProxyURL))
+		}
 	}
 	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil || credentialCtx.Err() != nil {

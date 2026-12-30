@@ -77,6 +77,13 @@ func TestAntigravityDualClientGrantAndRefresh(t *testing.T) {
 				if gotForm.Get("client_id") != tc.wantID || gotForm.Get("client_secret") != tc.wantSecret {
 					t.Fatalf("refresh form client = (%q, %q), want (%q, %q)", gotForm.Get("client_id"), gotForm.Get("client_secret"), tc.wantID, tc.wantSecret)
 				}
+				wantScope := ""
+				if tc.wantID == antigravity.UnifiedClientID {
+					wantScope = antigravity.UnifiedAICodeRefreshScope
+				}
+				if got := gotForm.Get("scope"); got != wantScope {
+					t.Fatalf("refresh form scope = %q, want %q", got, wantScope)
+				}
 			})
 		}
 	})
@@ -117,7 +124,7 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 					t.Fatalf("token call %d used wrong client: %v", tokenCalls, form)
 				}
 				if tokenCalls == 1 {
-					if form.Get("redirect_uri") != AntigravityDefaultCallbackURI() || form.Get("code") != "4/0UnifiedCode" {
+					if form.Get("redirect_uri") != AntigravityDefaultCallbackURI() || form.Get("code") != "4/0UnifiedCode" || form.Get("scope") != antigravity.UnifiedCodeExchangeScope {
 						t.Fatalf("unexpected code exchange form: %v", form)
 					}
 					return &http.Response{
@@ -126,12 +133,28 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 						Body:       io.NopCloser(bytes.NewBufferString(`{"access_token":"narrow-at","refresh_token":"unified-rt","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/flexible-api"}`)),
 					}, nil
 				}
+				wantScope := antigravity.UnifiedRefreshScope
+				if tokenCalls == 3 {
+					wantScope = antigravity.UnifiedAICodeRefreshScope
+				}
+				if form.Get("scope") != wantScope {
+					t.Fatalf("token call %d scope = %q, want %q", tokenCalls, form.Get("scope"), wantScope)
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}},
 					Body:       io.NopCloser(bytes.NewBufferString(`{"access_token":"broad-at","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/aicode openid"}`)),
 				}, nil
-			case strings.HasPrefix(r.URL.String(), "https://www.googleapis.com/oauth2/v2/userinfo"):
+			case r.URL.String() == antigravity.BusinessAICodeAPIEndpoint+antigravity.BusinessFetchLicensesPath:
+				if r.Header.Get("Authorization") != "Bearer broad-at" || r.Header.Get(antigravity.AccountTrackHeader) != "business" || r.Header.Get("User-Agent") != antigravity.DefaultCLIShortUserAgent() {
+					t.Fatalf("unexpected login fetchLicenses headers: %v", r.Header)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(bytes.NewBufferString(`{}`)),
+				}, nil
+			case r.URL.String() == antigravity.UserInfoEndpoint:
 				if r.Header.Get("Authorization") != "Bearer broad-at" {
 					t.Fatalf("userinfo used wrong token: %q", r.Header.Get("Authorization"))
 				}
@@ -144,10 +167,26 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 				if got := r.Header.Get(antigravity.AccountTrackHeader); got != antigravity.AccountTrackConsumer {
 					t.Fatalf("loadCodeAssist %s = %q, want %q", antigravity.AccountTrackHeader, got, antigravity.AccountTrackConsumer)
 				}
+				if got := r.Header.Get("User-Agent"); got != antigravity.DefaultCLIShortUserAgent() {
+					t.Fatalf("loadCodeAssist User-Agent = %q, want %q", got, antigravity.DefaultCLIShortUserAgent())
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": {"application/json"}},
 					Body:       io.NopCloser(bytes.NewBufferString(`{"cloudaicompanionProject":"aicode-consumers","paidTier":{"id":"ws-gemini-teams-premium-tier"},"currentTier":{"id":"standard-tier"}}`)),
+				}, nil
+			case r.URL.String() == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels":
+				if r.Header.Get(antigravity.AccountTrackHeader) != antigravity.AccountTrackConsumer || r.Header.Get("User-Agent") != antigravity.DefaultCLIShortUserAgent() {
+					t.Fatalf("unexpected login fetchAvailableModels headers: %v", r.Header)
+				}
+				body, _ := io.ReadAll(r.Body)
+				if string(body) != `{"project":"aicode-consumers"}` {
+					t.Fatalf("login fetchAvailableModels body = %s", body)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(bytes.NewBufferString(`{}`)),
 				}, nil
 			default:
 				t.Fatalf("unexpected request URL: %s", r.URL.String())
@@ -160,8 +199,8 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 	if errComplete != nil || record == nil {
 		t.Fatalf("CompleteBrowserLogin() = (%v, %v)", record, errComplete)
 	}
-	if tokenCalls != 2 {
-		t.Fatalf("expected 2 token calls, got %d", tokenCalls)
+	if tokenCalls != 3 {
+		t.Fatalf("expected 3 token calls, got %d", tokenCalls)
 	}
 	if record.Metadata[antigravity.OAuthClientMetadataKey] != antigravity.OAuthClientUnified {
 		t.Fatalf("oauth_client = %v, want %q", record.Metadata[antigravity.OAuthClientMetadataKey], antigravity.OAuthClientUnified)

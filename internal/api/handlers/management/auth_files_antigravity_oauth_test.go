@@ -388,14 +388,15 @@ func TestRequestAntigravityTokenLegacyV0RetainsNonPKCEBehavior(t *testing.T) {
 	}
 }
 
-func TestAntigravityV8AbortsSessionWhenCallbackTargetUnavailable(t *testing.T) {
+func TestAntigravityV8NativeRedirectDoesNotRequireCallbackServer(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stub := &stubAntigravityPKCEOAuthService{}
 	original := newAntigravityOAuthService
 	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService { return stub }
 	t.Cleanup(func() { newAntigravityOAuthService = original })
 
-	// No management server port is configured, so no callback target is available.
+	// The native redirect is hosted by antigravity.google, so no local callback
+	// target or forwarder is required to start the flow.
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
 	router := gin.New()
 	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
@@ -406,9 +407,10 @@ func TestAntigravityV8AbortsSessionWhenCallbackTargetUnavailable(t *testing.T) {
 	stub.mu.Lock()
 	state := stub.state
 	stub.mu.Unlock()
-	if recorder.Code != http.StatusInternalServerError || state == "" || IsOAuthSessionPending(state, "antigravity") {
-		t.Fatal("failed V8 callback setup left a pending OAuth session")
+	if recorder.Code != http.StatusOK || state == "" || !IsOAuthSessionPending(state, "antigravity") {
+		t.Fatalf("native redirect flow start = %d state=%q pending=%v", recorder.Code, state, IsOAuthSessionPending(state, "antigravity"))
 	}
+	CancelOAuthSession(state)
 }
 
 type antigravityMemoryStore struct {

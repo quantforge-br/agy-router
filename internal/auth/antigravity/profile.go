@@ -105,7 +105,8 @@ type ClientProfile struct {
 	UpdatedAt           string `json:"updated_at"`
 }
 
-// DefaultCLIUserAgent returns the User-Agent of the current approved agy release.
+// DefaultCLIUserAgent returns the full runtime User-Agent of the current
+// approved agy release (used on inference and Cloud Code runtime requests).
 func DefaultCLIUserAgent() string {
 	return ClientProfile{
 		CLIVersion: ApprovedCLIVersion,
@@ -114,6 +115,18 @@ func DefaultCLIUserAgent() string {
 		Arch:       ApprovedCLIArch,
 		AuthMethod: ApprovedCLIAuthMethod,
 	}.UserAgent()
+}
+
+// DefaultCLIShortUserAgent returns the short login-time User-Agent of the
+// current approved agy release. Native login and license calls omit auth_method.
+func DefaultCLIShortUserAgent() string {
+	return ClientProfile{
+		CLIVersion: ApprovedCLIVersion,
+		CL:         ApprovedCLIChangelist,
+		OSType:     ApprovedCLIOS,
+		Arch:       ApprovedCLIArch,
+		AuthMethod: ApprovedCLIAuthMethod,
+	}.ShortUserAgent()
 }
 
 // UserAgent renders the official CLI User-Agent template for this profile.
@@ -127,6 +140,19 @@ func (p ClientProfile) UserAgent() string {
 		return ""
 	}
 	return fmt.Sprintf("antigravity/cli/%s (aidev_client; os_type=%s; arch=%s; cl=%s; auth_method=%s)", version, osType, arch, cl, authMethod)
+}
+
+// ShortUserAgent renders the native login-time CLI User-Agent without the
+// auth_method suffix.
+func (p ClientProfile) ShortUserAgent() string {
+	version := strings.TrimSpace(p.CLIVersion)
+	cl := strings.TrimSpace(p.CL)
+	osType := strings.TrimSpace(p.OSType)
+	arch := strings.TrimSpace(p.Arch)
+	if version == "" || cl == "" || osType == "" || arch == "" {
+		return ""
+	}
+	return fmt.Sprintf("antigravity/cli/%s (aidev_client; os_type=%s; arch=%s; cl=%s)", version, osType, arch, cl)
 }
 
 // Validate reports whether the profile is structurally valid and uses an

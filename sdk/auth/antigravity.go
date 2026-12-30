@@ -51,7 +51,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	}
 
 	authSvc := antigravity.NewAntigravityAuth(cfg, nil)
-	authSvc.SetUserAgent(antigravity.DefaultCLIUserAgent())
+	authSvc.SetUserAgent(antigravity.DefaultCLIShortUserAgent())
 
 	state, err := misc.GenerateRandomState()
 	if err != nil {
@@ -69,7 +69,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	}
 	defer closeAntigravityCallbackServer(srv)
 
-	redirectURI := fmt.Sprintf("http://localhost:%d%s", port, antigravity.CallbackPath)
+	redirectURI := antigravity.NativeCallbackURI
 	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	if !opts.NoBrowser {
@@ -251,9 +251,10 @@ type AntigravityTokenResponse struct {
 	OAuthClient  string `json:"oauth_client,omitempty"`
 }
 
-// AntigravityDefaultCallbackURI returns the default loopback redirect URI for Antigravity OAuth.
+// AntigravityDefaultCallbackURI returns the native redirect URI registered for
+// the Antigravity Unified OAuth client.
 func AntigravityDefaultCallbackURI() string {
-	return fmt.Sprintf("http://localhost:%d%s", AntigravityDefaultCallbackPort, antigravity.CallbackPath)
+	return antigravity.NativeCallbackURI
 }
 
 // AntigravityAccountTrack returns the X-Aicode-Account-Track header value required
@@ -489,6 +490,11 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 	if token == nil || strings.TrimSpace(token.AccessToken) == "" {
 		return nil, fmt.Errorf("antigravity: token exchange returned empty access token")
 	}
+	if unified {
+		if errLicenses := authSvc.FetchLoginLicenses(ctx, token.AccessToken); errLicenses != nil {
+			log.Warnf("antigravity login: license lookup failed: %v", errLicenses)
+		}
+	}
 	email, subject, errUserInfo := authSvc.FetchLoginIdentity(ctx, token.AccessToken)
 	if errUserInfo != nil {
 		return nil, fmt.Errorf("antigravity: fetch user info failed: %w", errUserInfo)
@@ -499,6 +505,11 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 			return nil, errCtx
 		}
 		return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
+	}
+	if unified {
+		if errModels := authSvc.FetchLoginAvailableModels(ctx, strings.TrimSpace(token.AccessToken), project.ID); errModels != nil {
+			log.Warnf("antigravity login: model catalog lookup failed: %v", errModels)
+		}
 	}
 	record := BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil {

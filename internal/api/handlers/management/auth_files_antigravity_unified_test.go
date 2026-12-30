@@ -3,7 +3,6 @@ package management
 import (
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,9 +24,12 @@ import (
 
 type stubAntigravityUnifiedOAuthService struct {
 	stubAntigravityPKCEOAuthService
-	muUnified   sync.Mutex
-	redirectURI string
-	unifiedCode string
+	muUnified       sync.Mutex
+	redirectURI     string
+	unifiedCode     string
+	licensesCalls   int
+	modelsCalls     int
+	modelsProjectID string
 }
 
 func (s *stubAntigravityUnifiedOAuthService) BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
@@ -39,6 +41,21 @@ func (s *stubAntigravityUnifiedOAuthService) BuildUnifiedAuthURLWithPKCE(state, 
 	s.redirectURI = redirectURI
 	s.muUnified.Unlock()
 	return antigravity.NewAntigravityAuth(nil, nil).BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge)
+}
+
+func (s *stubAntigravityUnifiedOAuthService) FetchLoginLicenses(_ context.Context, accessToken string) error {
+	s.muUnified.Lock()
+	s.licensesCalls++
+	s.muUnified.Unlock()
+	return nil
+}
+
+func (s *stubAntigravityUnifiedOAuthService) FetchLoginAvailableModels(_ context.Context, accessToken, projectID string) error {
+	s.muUnified.Lock()
+	s.modelsCalls++
+	s.modelsProjectID = projectID
+	s.muUnified.Unlock()
+	return nil
 }
 
 func (s *stubAntigravityUnifiedOAuthService) ExchangeUnifiedCodeForTokensWithPKCE(_ context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error) {
@@ -59,7 +76,7 @@ func (s *stubAntigravityUnifiedOAuthService) ExchangeUnifiedCodeForTokensWithPKC
 	}, nil
 }
 
-func TestStartOAuthV8AntigravityUnifiedDefaultLoopbackFlow(t *testing.T) {
+func TestStartOAuthV8AntigravityUnifiedNativeRedirectFlow(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	stub := &stubAntigravityUnifiedOAuthService{
@@ -100,7 +117,7 @@ func TestStartOAuthV8AntigravityUnifiedDefaultLoopbackFlow(t *testing.T) {
 	}
 	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
 
-	wantRedirect := fmt.Sprintf("http://localhost:%d%s", antigravity.CallbackPort, antigravity.CallbackPath)
+	wantRedirect := antigravity.NativeCallbackURI
 	parsedURL, errParse := url.Parse(startResp.URL)
 	if errParse != nil {
 		t.Fatalf("parse auth URL: %v", errParse)
@@ -144,9 +161,15 @@ func TestStartOAuthV8AntigravityUnifiedDefaultLoopbackFlow(t *testing.T) {
 	stub.muUnified.Lock()
 	gotRedirect := stub.redirectURI
 	gotCode := stub.unifiedCode
+	gotLicenses := stub.licensesCalls
+	gotModels := stub.modelsCalls
+	gotModelsProject := stub.modelsProjectID
 	stub.muUnified.Unlock()
 	if gotRedirect != wantRedirect || gotCode != "4/0LoopbackUnifiedCode" {
 		t.Fatalf("unified exchange got (redirect=%q, code=%q)", gotRedirect, gotCode)
+	}
+	if gotLicenses != 1 || gotModels != 1 || gotModelsProject != "aicode-consumers" {
+		t.Fatalf("login onboarding calls = licenses %d, models %d project %q; want 1, 1, aicode-consumers", gotLicenses, gotModels, gotModelsProject)
 	}
 
 	expectedFile := filepath.Join(authDir, "antigravity-"+antigravity.LoginAccountBinding("10001")+".json")

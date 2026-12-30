@@ -13,11 +13,20 @@ const (
 	ClientSecret = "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"
 	CallbackPort = 51121
 	CallbackPath = "/auth/callback"
+	// NativeCallbackURI is the redirect URI registered for the official agy
+	// OAuth client. The installed CLI receives the code from its own loopback
+	// or manual paste flow; the authorization request itself uses this URI.
+	NativeCallbackURI = "https://antigravity.google/oauth-callback"
 
 	// Unified OAuth client credentials used by Antigravity CLI 1.6.1+ (Unified / Enterprise / Workspace).
 	UnifiedClientID     = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
 	UnifiedClientSecret = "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"
 	FlexibleAPIScope    = "https://www.googleapis.com/auth/flexible-api"
+
+	// Native Unified login token form scopes measured from agy 1.6.4-1.6.6.
+	UnifiedCodeExchangeScope  = "openid https://www.googleapis.com/auth/userinfo.email"
+	UnifiedRefreshScope       = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs"
+	UnifiedAICodeRefreshScope = UnifiedRefreshScope + " https://www.googleapis.com/auth/aicode"
 
 	OAuthClientMetadataKey = "oauth_client"
 	OAuthClientConsumer    = "consumer"
@@ -135,7 +144,7 @@ var Scopes = []string{
 const (
 	TokenEndpoint    = "https://oauth2.googleapis.com/token"
 	AuthEndpoint     = "https://accounts.google.com/o/oauth2/auth"
-	UserInfoEndpoint = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
+	UserInfoEndpoint = "https://www.googleapis.com/oauth2/v2/userinfo"
 )
 
 // Antigravity API configuration
@@ -149,4 +158,5 @@ const (
 	AICodeAPIVersion                = "v1alpha"
 	AICodeClaimBankedQuotaResetPath = "/v1alpha:claimBankedQuotaReset"
 	BusinessAICodeAPIEndpoint       = "https://businessaicode.googleapis.com"
+	BusinessFetchLicensesPath       = "/v1beta:fetchLicenses"
 )

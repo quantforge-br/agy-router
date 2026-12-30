@@ -29,7 +29,7 @@ func antigravityProfileMapForParityTest(t *testing.T, profile antigravity.Client
 
 func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 	const (
-		redirectURI = "http://localhost:51121/auth/callback"
+		redirectURI = antigravity.NativeCallbackURI
 		email       = "parity@example.com"
 		subject     = "10001"
 		projectID   = "parity-project-123"
@@ -84,7 +84,7 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 			clientID:       antigravity.UnifiedClientID,
 			clientSecret:   antigravity.UnifiedClientSecret,
 			authorizeScope: antigravity.FlexibleAPIScope,
-			tokenCalls:     2,
+			tokenCalls:     3,
 			accessToken:    "unified-broad-access",
 			refreshToken:   "unified-refresh",
 			oauthClient:    antigravity.OAuthClientUnified,
@@ -132,8 +132,11 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 			}
 
 			var tokenForms []url.Values
+			var events []string
 			userInfoCalls := 0
 			loadAssistCalls := 0
+			loginLicensesCalls := 0
+			loginModelsCalls := 0
 			client := &http.Client{
 				Transport: browserGrantTransport(func(req *http.Request) (*http.Response, error) {
 					switch {
@@ -156,24 +159,35 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 							t.Fatalf("parse token form: %v", errForm)
 						}
 						tokenForms = append(tokenForms, form)
+						events = append(events, "token")
+						wantExchangeScope := ""
+						if tc.unified {
+							wantExchangeScope = antigravity.UnifiedCodeExchangeScope
+						}
 						if len(tokenForms) == 1 {
 							if form.Get("grant_type") != "authorization_code" ||
 								form.Get("client_id") != tc.clientID || form.Get("client_secret") != tc.clientSecret ||
 								form.Get("code") != "parity-code" || form.Get("redirect_uri") != redirectURI ||
-								form.Get("code_verifier") != pkce.CodeVerifier {
+								form.Get("code_verifier") != pkce.CodeVerifier ||
+								form.Get("scope") != wantExchangeScope {
 								t.Fatalf("authorization_code form = %v", form)
 							}
 							return tc.newTokenResponse(), nil
 						}
-						if len(tokenForms) == 2 {
+						if len(tokenForms) == 2 || len(tokenForms) == 3 {
 							if !tc.unified {
-								t.Fatalf("legacy flow issued unexpected second token call: %v", form)
+								t.Fatalf("legacy flow issued unexpected extra token call: %v", form)
+							}
+							wantScope := antigravity.UnifiedRefreshScope
+							if len(tokenForms) == 3 {
+								wantScope = antigravity.UnifiedAICodeRefreshScope
 							}
 							if form.Get("grant_type") != "refresh_token" ||
 								form.Get("client_id") != antigravity.UnifiedClientID ||
 								form.Get("client_secret") != antigravity.UnifiedClientSecret ||
-								form.Get("refresh_token") != tc.refreshToken {
-								t.Fatalf("unified broad refresh form = %v", form)
+								form.Get("refresh_token") != tc.refreshToken ||
+								form.Get("scope") != wantScope {
+								t.Fatalf("unified refresh form %d = %v, want scope %q", len(tokenForms), form, wantScope)
 							}
 							return &http.Response{
 								StatusCode: http.StatusOK,
@@ -182,7 +196,66 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 							}, nil
 						}
 						t.Fatalf("unexpected extra token call: %v", form)
-					case strings.HasPrefix(req.URL.String(), "https://www.googleapis.com/oauth2/v2/userinfo"):
+					case req.URL.String() == antigravity.BusinessAICodeAPIEndpoint+antigravity.BusinessFetchLicensesPath:
+						if !tc.unified {
+							t.Fatalf("legacy flow issued unexpected login license call: %s", req.URL)
+						}
+						if req.Method != http.MethodGet {
+							t.Fatalf("login fetchLicenses method = %s, want GET", req.Method)
+						}
+						if got := req.Header.Get("User-Agent"); got != antigravity.DefaultCLIShortUserAgent() {
+							t.Fatalf("login fetchLicenses User-Agent = %q, want %q", got, antigravity.DefaultCLIShortUserAgent())
+						}
+						if got := req.Header.Get(antigravity.AccountTrackHeader); got != "business" {
+							t.Fatalf("login fetchLicenses %s = %q, want business", antigravity.AccountTrackHeader, got)
+						}
+						if got := req.Header.Get("Authorization"); got != "Bearer "+tc.accessToken {
+							t.Fatalf("login fetchLicenses Authorization = %q", got)
+						}
+						if req.Body != nil {
+							body, _ := io.ReadAll(req.Body)
+							if len(body) != 0 {
+								t.Fatalf("login fetchLicenses body = %q, want empty", body)
+							}
+						}
+						events = append(events, "fetchLicenses")
+						loginLicensesCalls++
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{}`)),
+						}, nil
+					case req.URL.String() == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels":
+						if !tc.unified {
+							t.Fatalf("legacy flow issued unexpected login model call: %s", req.URL)
+						}
+						if req.Method != http.MethodPost {
+							t.Fatalf("login fetchAvailableModels method = %s, want POST", req.Method)
+						}
+						if got := req.Header.Get("User-Agent"); got != antigravity.DefaultCLIShortUserAgent() {
+							t.Fatalf("login fetchAvailableModels User-Agent = %q, want %q", got, antigravity.DefaultCLIShortUserAgent())
+						}
+						if got := req.Header.Get(antigravity.AccountTrackHeader); got != "consumer" {
+							t.Fatalf("login fetchAvailableModels %s = %q, want consumer", antigravity.AccountTrackHeader, got)
+						}
+						if got := req.Header.Get("Authorization"); got != "Bearer "+tc.accessToken {
+							t.Fatalf("login fetchAvailableModels Authorization = %q", got)
+						}
+						bodyBytes, errRead := io.ReadAll(req.Body)
+						if errRead != nil {
+							t.Fatalf("read login fetchAvailableModels body: %v", errRead)
+						}
+						if string(bodyBytes) != `{"project":"`+projectID+`"}` {
+							t.Fatalf("login fetchAvailableModels body = %s", bodyBytes)
+						}
+						events = append(events, "fetchAvailableModels")
+						loginModelsCalls++
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{}`)),
+						}, nil
+					case req.URL.String() == antigravity.UserInfoEndpoint:
 						if req.Method != http.MethodGet {
 							t.Fatalf("userinfo method = %s, want GET", req.Method)
 						}
@@ -192,6 +265,7 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 						if req.Header.Get("User-Agent") != "" {
 							t.Fatalf("userinfo set unexpected User-Agent %q", req.Header.Get("User-Agent"))
 						}
+						events = append(events, "userinfo")
 						userInfoCalls++
 						return &http.Response{
 							StatusCode: http.StatusOK,
@@ -205,6 +279,10 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 						if got := req.Header.Get(antigravity.AccountTrackHeader); got != tc.accountTrack {
 							t.Fatalf("loadCodeAssist %s = %q, want %q", antigravity.AccountTrackHeader, got, tc.accountTrack)
 						}
+						if got := req.Header.Get("User-Agent"); got != antigravity.DefaultCLIShortUserAgent() {
+							t.Fatalf("loadCodeAssist User-Agent = %q, want %q", got, antigravity.DefaultCLIShortUserAgent())
+						}
+						events = append(events, "loadCodeAssist")
 						bodyBytes, errRead := io.ReadAll(req.Body)
 						if errRead != nil {
 							t.Fatalf("read loadCodeAssist body: %v", errRead)
@@ -235,6 +313,16 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 			}
 			if len(tokenForms) != tc.tokenCalls || userInfoCalls != 1 || loadAssistCalls != 1 {
 				t.Fatalf("call counts = token %d (want %d), userinfo %d, loadCodeAssist %d", len(tokenForms), tc.tokenCalls, userInfoCalls, loadAssistCalls)
+			}
+			wantEvents := []string{"token", "userinfo", "loadCodeAssist"}
+			if tc.unified {
+				wantEvents = []string{"token", "token", "token", "fetchLicenses", "userinfo", "loadCodeAssist", "fetchAvailableModels"}
+			}
+			if loginLicensesCalls != btoi(tc.unified) || loginModelsCalls != btoi(tc.unified) {
+				t.Fatalf("login onboarding calls = licenses %d, models %d, want unified only", loginLicensesCalls, loginModelsCalls)
+			}
+			if strings.Join(events, ",") != strings.Join(wantEvents, ",") {
+				t.Fatalf("login request sequence = %v, want %v", events, wantEvents)
 			}
 			if record.Provider != "antigravity" || record.Label != "antigravity" ||
 				record.ID != "antigravity-"+antigravity.LoginAccountBinding(subject)+".json" ||
@@ -326,6 +414,20 @@ func TestAntigravityLoginFlowParityMockTokenEndpoint(t *testing.T) {
 				refreshForm.Get("client_secret") != tc.clientSecret {
 				t.Fatalf("refresh form = %v, want client %q", refreshForm, tc.clientID)
 			}
+			wantRefreshScope := ""
+			if tc.unified {
+				wantRefreshScope = antigravity.UnifiedAICodeRefreshScope
+			}
+			if got := refreshForm.Get("scope"); got != wantRefreshScope {
+				t.Fatalf("refresh form scope = %q, want %q", got, wantRefreshScope)
+			}
 		})
 	}
+}
+
+func btoi(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

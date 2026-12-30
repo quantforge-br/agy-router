@@ -26,6 +26,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -1085,6 +1086,7 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 		owned.TLSClientConfig = &tls.Config{}
 	}
 	owned.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	antigravitytls.InstallOrderedTLS(owned)
 	owned.MaxIdleConnsPerHost = -1
 	client.Transport = owned
 	return client
@@ -1102,7 +1104,7 @@ func (o *AntigravityAuth) shortUserAgent() string {
 	if o != nil && strings.TrimSpace(o.platform) != "" {
 		return misc.AntigravityUserAgentForPlatform(o.platform)
 	}
-	return DefaultCLIUserAgent()
+	return DefaultCLIShortUserAgent()
 }
 
 func (o *AntigravityAuth) onboardUserAgent() string {
@@ -1188,7 +1190,7 @@ func (o *AntigravityAuth) BuildAuthURL(state, redirectURI string) string {
 // is non-empty, it attaches PKCE S256 parameters (code_challenge and code_challenge_method=S256).
 func (o *AntigravityAuth) BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
+		redirectURI = NativeCallbackURI
 	}
 	return buildAntigravityAuthURL(ClientID, strings.Join(Scopes, " "), state, redirectURI, codeChallenge)
 }
@@ -1198,7 +1200,7 @@ func (o *AntigravityAuth) BuildAuthURLWithPKCE(state, redirectURI, codeChallenge
 // when redirectURI is empty.
 func (o *AntigravityAuth) BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
+		redirectURI = NativeCallbackURI
 	}
 	return buildAntigravityAuthURL(UnifiedClientID, FlexibleAPIScope, state, redirectURI, codeChallenge)
 }
@@ -1227,7 +1229,7 @@ func (o *AntigravityAuth) ExchangeCodeForTokens(ctx context.Context, code, redir
 // ExchangeCodeForTokensWithPKCE exchanges an authorization code for access and refresh tokens,
 // attaching code_verifier when non-empty.
 func (o *AntigravityAuth) ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
-	token, err := o.exchangeCodeForTokensWithClient(ctx, ClientID, ClientSecret, code, redirectURI, codeVerifier)
+	token, err := o.exchangeCodeForTokensWithClient(ctx, ClientID, ClientSecret, code, redirectURI, codeVerifier, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1236,14 +1238,14 @@ func (o *AntigravityAuth) ExchangeCodeForTokensWithPKCE(ctx context.Context, cod
 }
 
 // ExchangeUnifiedCodeForTokensWithPKCE exchanges an authorization code using UnifiedClientID
-// and UnifiedClientSecret. If the initial token response omits or only carries narrow scopes
-// (for example flexible-api or openid/email), it automatically performs a broad refresh so
-// the returned access token carries the full Antigravity scope set required for discovery.
+// and UnifiedClientSecret, then performs the native login refreshes: one with the
+// base scope set and one with the AICode-inclusive set. The returned token carries
+// the full Antigravity scope set required for discovery and AI Code access.
 func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
 	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d%s", CallbackPort, CallbackPath)
+		redirectURI = NativeCallbackURI
 	}
-	token, errExchange := o.exchangeCodeForTokensWithClient(ctx, UnifiedClientID, UnifiedClientSecret, code, redirectURI, codeVerifier)
+	token, errExchange := o.exchangeCodeForTokensWithClient(ctx, UnifiedClientID, UnifiedClientSecret, code, redirectURI, codeVerifier, UnifiedCodeExchangeScope)
 	if errExchange != nil {
 		return nil, errExchange
 	}
@@ -1251,9 +1253,11 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 		return nil, nil
 	}
 	token.OAuthClient = OAuthClientUnified
-	if refreshToken := strings.TrimSpace(token.RefreshToken); refreshToken != "" &&
-		!HasRequiredAntigravityScopes(token.Scope) {
-		refreshed, errRefresh := o.refreshUnifiedBroadToken(ctx, refreshToken)
+	if refreshToken := strings.TrimSpace(token.RefreshToken); refreshToken != "" {
+		if _, errRefresh := o.refreshUnifiedToken(ctx, refreshToken, UnifiedRefreshScope); errRefresh != nil {
+			return nil, errRefresh
+		}
+		refreshed, errRefresh := o.refreshUnifiedToken(ctx, refreshToken, UnifiedAICodeRefreshScope)
 		if errRefresh != nil {
 			return nil, errRefresh
 		}
@@ -1278,7 +1282,7 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 	return token, nil
 }
 
-func (o *AntigravityAuth) exchangeCodeForTokensWithClient(ctx context.Context, clientID, clientSecret, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
+func (o *AntigravityAuth) exchangeCodeForTokensWithClient(ctx context.Context, clientID, clientSecret, code, redirectURI, codeVerifier, scope string) (*TokenResponse, error) {
 	data := url.Values{}
 	data.Set("code", code)
 	data.Set("client_id", clientID)
@@ -1288,15 +1292,21 @@ func (o *AntigravityAuth) exchangeCodeForTokensWithClient(ctx context.Context, c
 	if trimmedVerifier := strings.TrimSpace(codeVerifier); trimmedVerifier != "" {
 		data.Set("code_verifier", trimmedVerifier)
 	}
+	if trimmedScope := strings.TrimSpace(scope); trimmedScope != "" {
+		data.Set("scope", trimmedScope)
+	}
 	return o.postOAuthTokenForm(ctx, data, "antigravity token exchange")
 }
 
-func (o *AntigravityAuth) refreshUnifiedBroadToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+func (o *AntigravityAuth) refreshUnifiedToken(ctx context.Context, refreshToken, scope string) (*TokenResponse, error) {
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", refreshToken)
 	data.Set("client_id", UnifiedClientID)
 	data.Set("client_secret", UnifiedClientSecret)
+	if trimmedScope := strings.TrimSpace(scope); trimmedScope != "" {
+		data.Set("scope", trimmedScope)
+	}
 	return o.postOAuthTokenForm(ctx, data, "antigravity unified token refresh")
 }
 
@@ -1344,6 +1354,76 @@ func (o *AntigravityAuth) postOAuthTokenForm(ctx context.Context, data url.Value
 		return nil, fmt.Errorf("%s: invalid token response", opName)
 	}
 	return &token, nil
+}
+
+// FetchLoginLicenses performs the native login-time license lookup on the
+// business AICode host with the business account-track header.
+func (o *AntigravityAuth) FetchLoginLicenses(ctx context.Context, accessToken string) error {
+	accessToken = strings.TrimSpace(accessToken)
+	if accessToken == "" {
+		return fmt.Errorf("antigravity login licenses: missing access token")
+	}
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, BusinessAICodeAPIEndpoint+BusinessFetchLicensesPath, nil)
+	if errReq != nil {
+		return fmt.Errorf("antigravity login licenses: create request: %w", errReq)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("User-Agent", o.shortUserAgent())
+	req.Header.Set("X-Aicode-Account-Track", "business")
+	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
+	if errDo != nil {
+		return fmt.Errorf("antigravity login licenses: execute request: %w", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("antigravity login licenses: close body error: %v", errClose)
+		}
+	}()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAntigravityAuthResponseBytes))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return &HTTPStatusError{
+			StatusCodeValue: resp.StatusCode,
+			Message:         fmt.Sprintf("antigravity login licenses: request failed: status %d", resp.StatusCode),
+			RetryAfterValue: retryAfterFromHeaders(resp.Header),
+		}
+	}
+	return nil
+}
+
+// FetchLoginAvailableModels performs the native login-time catalog lookup
+// after project discovery.
+func (o *AntigravityAuth) FetchLoginAvailableModels(ctx context.Context, accessToken, projectID string) error {
+	accessToken = strings.TrimSpace(accessToken)
+	if accessToken == "" {
+		return fmt.Errorf("antigravity login models: missing access token")
+	}
+	req, errReq := (CloudCodeProbeRequest{
+		AccessToken:  accessToken,
+		UserAgent:    o.shortUserAgent(),
+		ProjectID:    strings.TrimSpace(projectID),
+		AccountTrack: o.AccountTrack(),
+	}).NewRequest(ctx, AvailableModelsPath, "")
+	if errReq != nil {
+		return fmt.Errorf("antigravity login models: create request: %w", errReq)
+	}
+	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
+	if errDo != nil {
+		return fmt.Errorf("antigravity login models: execute request: %w", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("antigravity login models: close body error: %v", errClose)
+		}
+	}()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAntigravityAuthResponseBytes))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return &HTTPStatusError{
+			StatusCodeValue: resp.StatusCode,
+			Message:         fmt.Sprintf("antigravity login models: request failed: status %d", resp.StatusCode),
+			RetryAfterValue: retryAfterFromHeaders(resp.Header),
+		}
+	}
+	return nil
 }
 
 // FetchUserInfo retrieves the account email without returning raw profile data.

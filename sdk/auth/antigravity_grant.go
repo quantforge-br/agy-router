@@ -158,7 +158,13 @@ func antigravityRefreshForm(grant string) url.Values {
 
 func antigravityRefreshFormForMetadata(grant string, metadata map[string]any) url.Values {
 	clientID, clientSecret := antigravity.OAuthClientCredentials(metadata)
-	return url.Values{"grant_type": {"refresh_token"}, "refresh_token": {grant}, "client_id": {clientID}, "client_secret": {clientSecret}}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {grant}, "client_id": {clientID}, "client_secret": {clientSecret}}
+	if antigravity.IsUnifiedOAuthMetadata(metadata) {
+		// Native Unified refreshes send the full scope set; legacy consumer
+		// refreshes omit scope entirely.
+		form.Set("scope", antigravity.UnifiedAICodeRefreshScope)
+	}
+	return form
 }
 
 // AntigravityAICodeGrantForm restricts the exchange to the single AICode scope.

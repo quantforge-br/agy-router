@@ -121,8 +121,10 @@ func TestAntigravityAuthURLAndExchangePKCES256(t *testing.T) {
 	if got := legacyURL.Query().Get("code_challenge_method"); got != "" {
 		t.Fatalf("legacy BuildAuthURL code_challenge_method = %q, want empty", got)
 	}
-	if got := legacyURL.Query().Get("redirect_uri"); got != redirectURI {
-		t.Fatalf("legacy BuildAuthURL default redirect_uri = %q, want %q", got, redirectURI)
+	if got := legacyURL.Query().Get("redirect_uri"); got != NativeCallbackURI {
+		// The custom redirectURI is not used by BuildAuthURL; its default is the
+		// native callback registered for the official Unified client.
+		t.Fatalf("legacy BuildAuthURL default redirect_uri = %q, want %q", got, NativeCallbackURI)
 	}
 
 	var capturedForm url.Values
@@ -202,7 +204,7 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 	if got := q.Get("client_id"); got != UnifiedClientID {
 		t.Fatalf("client_id = %q, want %q", got, UnifiedClientID)
 	}
-	const wantDefaultRedirect = "http://localhost:51121/auth/callback"
+	const wantDefaultRedirect = NativeCallbackURI
 	if got := q.Get("redirect_uri"); got != wantDefaultRedirect {
 		t.Fatalf("redirect_uri = %q, want %q", got, wantDefaultRedirect)
 	}
@@ -240,22 +242,29 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 	if errEx != nil {
 		t.Fatalf("ExchangeUnifiedCodeForTokensWithPKCE() error: %v", errEx)
 	}
-	if len(forms) != 2 {
-		t.Fatalf("expected 2 token requests (code exchange + broad refresh), got %d", len(forms))
+	if len(forms) != 3 {
+		t.Fatalf("expected 3 token requests (code exchange + base refresh + AICode refresh), got %d", len(forms))
 	}
 	if forms[0].Get("grant_type") != "authorization_code" ||
 		forms[0].Get("client_id") != UnifiedClientID ||
 		forms[0].Get("client_secret") != UnifiedClientSecret ||
 		forms[0].Get("redirect_uri") != wantDefaultRedirect ||
 		forms[0].Get("code") != "4/0A-code" ||
-		forms[0].Get("code_verifier") != pkce.CodeVerifier {
+		forms[0].Get("code_verifier") != pkce.CodeVerifier ||
+		forms[0].Get("scope") != UnifiedCodeExchangeScope {
 		t.Fatalf("unexpected authorization_code form: %v", forms[0])
 	}
 	if forms[1].Get("grant_type") != "refresh_token" ||
 		forms[1].Get("client_id") != UnifiedClientID ||
 		forms[1].Get("client_secret") != UnifiedClientSecret ||
-		forms[1].Get("refresh_token") != "unified-rt" {
-		t.Fatalf("unexpected broad refresh form: %v", forms[1])
+		forms[1].Get("refresh_token") != "unified-rt" ||
+		forms[1].Get("scope") != UnifiedRefreshScope {
+		t.Fatalf("unexpected base refresh form: %v", forms[1])
+	}
+	if forms[2].Get("grant_type") != "refresh_token" ||
+		forms[2].Get("refresh_token") != "unified-rt" ||
+		forms[2].Get("scope") != UnifiedAICodeRefreshScope {
+		t.Fatalf("unexpected AICode refresh form: %v", forms[2])
 	}
 	if tok.AccessToken != "broad-at" || tok.RefreshToken != "unified-rt" || tok.OAuthClient != OAuthClientUnified || !HasAICodeScope(tok.Scope) {
 		t.Fatalf("unexpected unified token: %+v", tok)
@@ -273,8 +282,8 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 		}),
 	}
 	tok2, errEx2 := NewAntigravityAuth(nil, emptyScopeClient).ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "4/0A-empty-scope", "", pkce.CodeVerifier)
-	if errEx2 != nil || emptyScopeCalls != 2 || tok2.AccessToken != "broad-at-2" || !HasAICodeScope(tok2.Scope) {
-		t.Fatalf("empty-scope unified exchange = (%+v, %v, calls=%d), want broad refresh", tok2, errEx2, emptyScopeCalls)
+	if errEx2 != nil || emptyScopeCalls != 3 || tok2.AccessToken != "broad-at-2" || !HasAICodeScope(tok2.Scope) {
+		t.Fatalf("empty-scope unified exchange = (%+v, %v, calls=%d), want base and AICode refreshes", tok2, errEx2, emptyScopeCalls)
 	}
 
 	// Verify dual-client metadata resolution.
