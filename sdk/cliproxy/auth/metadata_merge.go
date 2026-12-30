@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
@@ -31,6 +32,7 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 	if target.Metadata == nil {
 		target.Metadata = make(map[string]any)
 	}
+	mergeExistingAntigravityClientProfile(target, existingMap)
 	if _, explicitlySet := target.Metadata["disabled"]; !explicitlySet {
 		if disabled, ok := existingMap["disabled"].(bool); ok {
 			target.Disabled = disabled
@@ -88,6 +90,47 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 	if setter, ok := target.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 		setter.SetMetadata(target.Metadata)
 	}
+}
+
+// mergeExistingAntigravityClientProfile keeps the installation identity of an
+// Antigravity account across OAuth re-login and targeted recovery. The fresh
+// login contributes the current approved CLI release and OAuth client variant,
+// while profile_id, installation_id/installation_uuid, machine_id and
+// generated_at stay stable for the lifetime of the account.
+func mergeExistingAntigravityClientProfile(target *Auth, existingMap map[string]any) {
+	if target == nil || !strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
+		return
+	}
+	existingProfile, okExisting := antigravity.ProfileForMetadata(existingMap)
+	if !okExisting {
+		return
+	}
+	targetProfile, okTarget := antigravity.ProfileForMetadata(target.Metadata)
+	if !okTarget {
+		// Without a valid freshly generated profile, leave the existing value
+		// for the generic copy loop below.
+		return
+	}
+	merged := existingProfile
+	merged.CLIVersion = targetProfile.CLIVersion
+	merged.CL = targetProfile.CL
+	merged.OSType = targetProfile.OSType
+	merged.Arch = targetProfile.Arch
+	merged.AuthMethod = targetProfile.AuthMethod
+	merged.OAuthClient = targetProfile.OAuthClient
+	merged.PinnedReleaseSHA256 = targetProfile.PinnedReleaseSHA256
+	if strings.TrimSpace(targetProfile.UpdatedAt) != "" {
+		merged.UpdatedAt = targetProfile.UpdatedAt
+	}
+	encoded, errMarshal := json.Marshal(merged)
+	if errMarshal != nil {
+		return
+	}
+	var asMap map[string]any
+	if errUnmarshal := json.Unmarshal(encoded, &asMap); errUnmarshal != nil {
+		return
+	}
+	target.Metadata["client_profile"] = asMap
 }
 
 // MergePreparedAuth merges prepared request auth updates into current without modifying
