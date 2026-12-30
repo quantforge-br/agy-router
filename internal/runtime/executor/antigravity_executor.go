@@ -328,9 +328,10 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 // The standard net/http transport only appends Accept-Encoding after regular
 // headers when it adds the header itself; Antigravity sets it explicitly to
 // keep raw response compression available to the ingress caller, so the
-// connection rewriter restores the native ordering. Existing custom TLS
-// dialers (for example HTTPS proxies or embedder-provided mTLS transports) are
-// preserved untouched.
+// connection rewriter restores the native ordering. Transports with a custom
+// TLS dialer (for example HTTPS proxies or embedder-provided mTLS transports)
+// cannot be wrapped losslessly and are rejected fail-closed by
+// newAntigravityHTTPClient; this helper leaves them untouched for inspection.
 func installAntigravityOrderedTLS(clone *http.Transport) {
 	if clone == nil || clone.DialTLSContext != nil || clone.DialTLS != nil {
 		return
@@ -400,6 +401,51 @@ func installAntigravityOrderedTLS(clone *http.Transport) {
 			state: tlsState,
 		}, nil
 	}
+}
+
+var antigravityCustomTLSDialerWarningOnce sync.Once
+
+func antigravityTransportHasCustomTLSDialer(transport *http.Transport) bool {
+	return transport != nil && (transport.DialTLSContext != nil || transport.DialTLS != nil)
+}
+
+func antigravityWarnCustomTLSDialer() {
+	antigravityCustomTLSDialerWarningOnce.Do(func() {
+		log.Warn("antigravity executor: rejecting transport with a custom TLS dialer (HTTPS proxy or embedder DialTLS) because native ordered TLS/ClientHello parity cannot be preserved")
+	})
+}
+
+func antigravityRejectedTLSParityClient(timeout time.Duration) *http.Client {
+	antigravityWarnCustomTLSDialer()
+	return &http.Client{Timeout: timeout, Transport: antigravityRejectedTLSDialerTransport{}}
+}
+
+// antigravityRejectCustomTLSDialer fails closed when the effective transport
+// bypasses the native ordered TLS/uTLS path through DialTLS/DialTLSContext.
+// Default, SOCKS5, HTTP proxy, and custom DialContext transports are wrapped by
+// installAntigravityOrderedTLS and pass through unchanged.
+func antigravityRejectCustomTLSDialer(client *http.Client, transport *http.Transport) *http.Client {
+	if client == nil {
+		return nil
+	}
+	if !antigravityTransportHasCustomTLSDialer(transport) {
+		return client
+	}
+	antigravityWarnCustomTLSDialer()
+	rejected := *client
+	rejected.Transport = antigravityRejectedTLSDialerTransport{}
+	return &rejected
+}
+
+func antigravityProxyUsesCustomTLSDialer(proxyURL string) bool {
+	parsed, errParse := url.Parse(strings.TrimSpace(proxyURL))
+	return errParse == nil && parsed != nil && strings.EqualFold(parsed.Scheme, "https")
+}
+
+type antigravityRejectedTLSDialerTransport struct{}
+
+func (antigravityRejectedTLSDialerTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("antigravity transport parity unsupported: custom TLS dialer bypasses native ordered TLS/ClientHello; use the default transport or a SOCKS5/HTTP proxy")
 }
 
 // antigravityUTLSConfig converts a caller TLS configuration into the uTLS
@@ -474,7 +520,7 @@ func antigravityUTLSCertificates(certs []tls.Certificate) []utls.Certificate {
 	return out
 }
 
-// antigravityTLSClientHelloSpec matches the official agy 1.6.4/1.6.5 ClientHello
+// antigravityTLSClientHelloSpec matches the official agy 1.6.4-1.6.6 ClientHello
 // wire profile captured from the Go 1.28 internal toolchain: cipher/extension
 // ordering, supported groups, signature-algorithm order, X25519MLKEM768 +
 // P-384 key shares and ECH GREASE extension shape match the native client
@@ -814,6 +860,9 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 	// credential-scoped proxy transport only here so other providers keep their
 	// existing lifecycle and different OAuth identities remain isolated.
 	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" {
+		if antigravityProxyUsesCustomTLSDialer(proxyURL) {
+			return antigravityRejectedTLSParityClient(timeout)
+		}
 		if transport := antigravityProxiedHTTP11Transport(auth, proxyURL, cfg); transport != nil {
 			return &http.Client{Transport: transport, Timeout: timeout}
 		}
@@ -824,6 +873,10 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 	client := helps.NewProxyAwareHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, timeout)
 	// Direct requests share an HTTP/1.1 pool only within the selected credential.
 	if client.Transport == nil {
+		if antigravityTransportHasCustomTLSDialer(antigravityBaseTransport) {
+			client.Transport = antigravityBaseTransport
+			return antigravityRejectCustomTLSDialer(client, antigravityBaseTransport)
+		}
 		client.Transport = antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg)
 		return client
 	}
@@ -841,6 +894,9 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 		// to http.DefaultTransport, which advertises h2 over ALPN and breaks the
 		// Antigravity fingerprint, so substitute the process base transport.
 		transport = antigravityBaseTransport
+	}
+	if antigravityTransportHasCustomTLSDialer(transport) {
+		return antigravityRejectCustomTLSDialer(client, transport)
 	}
 	client.Transport = antigravityHTTP11Transport(auth, transport, cfg)
 	return client

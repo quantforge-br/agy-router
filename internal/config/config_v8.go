@@ -1226,6 +1226,9 @@ func ValidateV8Config(data []byte) error {
 	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
 		return errAntigravity
 	}
+	if errIngress := cfg.Ingress.Validate(); errIngress != nil {
+		return errIngress
+	}
 	if errMeta := cfg.Meta.Validate(); errMeta != nil {
 		return errMeta
 	}

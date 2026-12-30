@@ -121,3 +121,52 @@ func TestMergeExistingAuthMetadataPreservesClientProfileWhenFreshProfileMalforme
 		t.Fatalf("installation identity changed: got %+v, want %+v", merged, existingProfile)
 	}
 }
+
+func TestMergeExistingAuthMetadataPreservesPlatformTupleAcrossRelogin(t *testing.T) {
+	existingProfile, errExisting := antigravity.NewClientProfileForPlatform(
+		"antigravity-darwin.json", "darwin@example.com", true,
+		antigravity.ApprovedCLIDarwinARM64Version, "darwin", "arm64",
+		time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+	if errExisting != nil {
+		t.Fatalf("existing platform profile: %v", errExisting)
+	}
+	freshProfile, errFresh := antigravity.NewClientProfile(
+		"antigravity-darwin.json", "darwin@example.com", false,
+		time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC))
+	if errFresh != nil {
+		t.Fatalf("fresh default profile: %v", errFresh)
+	}
+	if existingProfile.OSType == freshProfile.OSType {
+		t.Fatal("test setup requires distinct platforms")
+	}
+	target := &Auth{
+		ID:       "antigravity-darwin.json",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"email":          "darwin@example.com",
+			"client_profile": antigravityProfileMapForTest(t, freshProfile),
+		},
+	}
+	MergeExistingAuthMetadata(target, map[string]any{
+		"client_profile": antigravityProfileMapForTest(t, existingProfile),
+	})
+	merged, okProfile := antigravity.ProfileForMetadata(target.Metadata)
+	if !okProfile {
+		t.Fatalf("merged metadata missing profile: %#v", target.Metadata["client_profile"])
+	}
+	if merged.ProfileID != existingProfile.ProfileID ||
+		merged.InstallationID != existingProfile.InstallationID ||
+		merged.InstallationUUID != existingProfile.InstallationUUID ||
+		merged.GeneratedAt != existingProfile.GeneratedAt {
+		t.Fatalf("re-login changed device identity: got %+v, existing %+v", merged, existingProfile)
+	}
+	if merged.CLIVersion != existingProfile.CLIVersion || merged.CL != existingProfile.CL ||
+		merged.OSType != "darwin" || merged.Arch != "arm64" ||
+		merged.PinnedReleaseSHA256 != existingProfile.PinnedReleaseSHA256 ||
+		merged.UpdatedAt != existingProfile.UpdatedAt {
+		t.Fatalf("re-login replaced platform tuple: got %+v, existing %+v", merged, existingProfile)
+	}
+	if merged.OAuthClient != freshProfile.OAuthClient {
+		t.Fatalf("re-login did not refresh oauth_client: got %q, fresh %q", merged.OAuthClient, freshProfile.OAuthClient)
+	}
+}

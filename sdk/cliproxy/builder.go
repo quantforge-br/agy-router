@@ -255,6 +255,9 @@ func (b *Builder) Build() (*Service, error) {
 	if errValidate := b.cfg.Antigravity.Validate(); errValidate != nil {
 		return nil, fmt.Errorf("cliproxy: validate Antigravity configuration: %w", errValidate)
 	}
+	if errValidate := b.cfg.Ingress.Validate(); errValidate != nil {
+		return nil, fmt.Errorf("cliproxy: validate ingress configuration: %w", errValidate)
+	}
 	if errValidate := b.cfg.Meta.Validate(); errValidate != nil {
 		return nil, fmt.Errorf("cliproxy: validate Meta configuration: %w", errValidate)
 	}

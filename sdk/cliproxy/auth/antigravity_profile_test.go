@@ -144,6 +144,35 @@ func TestAntigravityUserAgentOverrideUsesClientProfile(t *testing.T) {
 	if got := AntigravityUserAgentOverride(auth, ""); got != "antigravity/custom/9.9 (aidev_client)" {
 		t.Fatalf("explicit user_agent override = %q", got)
 	}
+	for _, tc := range []struct {
+		name    string
+		version string
+		osType  string
+		arch    string
+		wantUA  string
+	}{
+		{
+			name: "darwin_arm64", version: antigravity.ApprovedCLIDarwinARM64Version,
+			osType: "darwin", arch: "arm64",
+			wantUA: "antigravity/cli/1.6.6 (aidev_client; os_type=darwin; arch=arm64; cl=1054886655; auth_method=consumer)",
+		},
+		{
+			name: "windows_amd64", version: antigravity.ApprovedCLIWindowsAMD64Version,
+			osType: "windows", arch: "amd64",
+			wantUA: "antigravity/cli/1.6.6 (aidev_client; os_type=windows; arch=amd64; cl=1054886655; auth_method=consumer)",
+		},
+	} {
+		platformProfile, errProfile := antigravity.NewClientProfileForPlatform(
+			"ag-"+tc.name, "ag-"+tc.name+"@example.com", true, tc.version, tc.osType, tc.arch, time.Now())
+		if errProfile != nil {
+			t.Fatalf("%s profile: %v", tc.name, errProfile)
+		}
+		platformAuth := &Auth{ID: "ag-" + tc.name, Provider: "antigravity",
+			Metadata: map[string]any{"client_profile": platformProfile}}
+		if got := AntigravityUserAgentOverride(platformAuth, ""); got != tc.wantUA {
+			t.Fatalf("%s UserAgentOverride = %q, want %q", tc.name, got, tc.wantUA)
+		}
+	}
 }
 
 func TestBackfillAntigravityProfilesReconcilesBothOAuthDirections(t *testing.T) {
@@ -345,5 +374,106 @@ func TestMigrateAntigravityProfilesMovesOnlyListedAccounts(t *testing.T) {
 	restored.UpdatedAt = before.UpdatedAt
 	if restored != before {
 		t.Fatalf("rollback profile = %+v, want %+v", restored, before)
+	}
+}
+
+func TestMigrateAntigravityProfilesToPlatformPreservesIdentity(t *testing.T) {
+	store := &profileTestStore{}
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	ctx := context.Background()
+	created := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	original, errProfile := antigravity.NewClientProfile("ag-platform", "platform@example.com", true, created)
+	if errProfile != nil {
+		t.Fatal(errProfile)
+	}
+	if _, errRegister := manager.Register(ctx, &Auth{
+		ID: "ag-platform", Provider: "antigravity", FileName: "ag-platform.json", Status: StatusActive,
+		Attributes: map[string]string{AttributePath: "/tmp/ag-platform.json"},
+		Metadata: map[string]any{
+			"type": "antigravity", "email": "platform@example.com", "access_token": "token", "refresh_token": "refresh",
+			"oauth_client": antigravity.OAuthClientUnified, "client_profile": original,
+		},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	profileOf := func() antigravity.ClientProfile {
+		t.Helper()
+		auth, okAuth := manager.GetByID("ag-platform")
+		if !okAuth {
+			t.Fatal("ag-platform missing")
+		}
+		profile, okProfile := antigravity.ProfileForMetadata(auth.Metadata)
+		if !okProfile {
+			t.Fatal("ag-platform profile invalid")
+		}
+		return profile
+	}
+	assertIdentity := func(stage string, got antigravity.ClientProfile) {
+		t.Helper()
+		if got.ProfileID != original.ProfileID || got.InstallationID != original.InstallationID ||
+			got.InstallationUUID != original.InstallationUUID || got.MachineID != original.MachineID ||
+			got.GeneratedAt != original.GeneratedAt || got.OAuthClient != original.OAuthClient {
+			t.Fatalf("%s changed device identity: got %+v, original %+v", stage, got, original)
+		}
+	}
+
+	result := manager.MigrateAntigravityProfilesToPlatform(ctx, []string{"ag-platform"},
+		antigravity.ApprovedCLIDarwinARM64Version, "darwin", "arm64")
+	if len(result.Updated) != 1 || result.Updated[0] != "ag-platform" || len(result.Failed) != 0 {
+		t.Fatalf("darwin migration result = %+v", result)
+	}
+	darwinProfile := profileOf()
+	assertIdentity("darwin migration", darwinProfile)
+	if darwinProfile.CLIVersion != antigravity.ApprovedCLIDarwinARM64Version ||
+		darwinProfile.CL != antigravity.ApprovedCLIDarwinARM64Changelist ||
+		darwinProfile.OSType != "darwin" || darwinProfile.Arch != "arm64" ||
+		darwinProfile.PinnedReleaseSHA256 != antigravity.ApprovedCLIDarwinARM64SHA256 {
+		t.Fatalf("darwin tuple mismatch: %+v", darwinProfile)
+	}
+	const wantDarwinUA = "antigravity/cli/1.6.6 (aidev_client; os_type=darwin; arch=arm64; cl=1054886655; auth_method=consumer)"
+	if got := darwinProfile.UserAgent(); got != wantDarwinUA {
+		t.Fatalf("darwin UA = %q, want %q", got, wantDarwinUA)
+	}
+	if again := manager.MigrateAntigravityProfilesToPlatform(ctx, []string{"ag-platform"},
+		antigravity.ApprovedCLIDarwinARM64Version, "darwin", "arm64"); len(again.Unchanged) != 1 || len(again.Updated) != 0 {
+		t.Fatalf("repeated darwin migration = %+v", again)
+	}
+
+	result = manager.MigrateAntigravityProfilesToPlatform(ctx, []string{"ag-platform"},
+		antigravity.ApprovedCLIWindowsAMD64Version, "windows", "amd64")
+	if len(result.Updated) != 1 || len(result.Failed) != 0 {
+		t.Fatalf("windows migration result = %+v", result)
+	}
+	windowsProfile := profileOf()
+	assertIdentity("windows migration", windowsProfile)
+	if windowsProfile.OSType != "windows" || windowsProfile.Arch != "amd64" ||
+		windowsProfile.CLIVersion != antigravity.ApprovedCLIWindowsAMD64Version ||
+		windowsProfile.PinnedReleaseSHA256 != antigravity.ApprovedCLIWindowsAMD64SHA256 {
+		t.Fatalf("windows tuple mismatch: %+v", windowsProfile)
+	}
+	if got, want := windowsProfile.UserAgent(), "antigravity/cli/1.6.6 (aidev_client; os_type=windows; arch=amd64; cl=1054886655; auth_method=consumer)"; got != want {
+		t.Fatalf("windows UA = %q, want %q", got, want)
+	}
+
+	unapproved := manager.MigrateAntigravityProfilesToPlatform(ctx, []string{"ag-platform"},
+		"1.6.6", "linux", "arm64")
+	if len(unapproved.Failed) != 1 || unapproved.Failed["ag-platform"] == "" || len(unapproved.Updated) != 0 {
+		t.Fatalf("unapproved platform migration = %+v", unapproved)
+	}
+	if after := profileOf(); after != windowsProfile {
+		t.Fatalf("failed migration modified profile: %+v", after)
+	}
+
+	rollback := manager.MigrateAntigravityProfilesToPlatform(ctx, []string{"ag-platform"},
+		antigravity.ApprovedCLIVersion, "linux", "amd64")
+	if len(rollback.Updated) != 1 || len(rollback.Failed) != 0 {
+		t.Fatalf("rollback migration result = %+v", rollback)
+	}
+	linuxProfile := profileOf()
+	assertIdentity("rollback migration", linuxProfile)
+	if linuxProfile.OSType != "linux" || linuxProfile.Arch != "amd64" ||
+		linuxProfile.CLIVersion != antigravity.ApprovedCLIVersion ||
+		linuxProfile.PinnedReleaseSHA256 != antigravity.ApprovedReleaseSHA256 {
+		t.Fatalf("rollback tuple mismatch: %+v", linuxProfile)
 	}
 }

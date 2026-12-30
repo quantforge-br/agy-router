@@ -5,7 +5,8 @@ This script only talks to the router management API. It lists legacy
 (non-unified) Antigravity credentials, starts a targeted OAuth login for one
 file at a time, helps submit the Google callback URL, polls the login status,
 and verifies that the targeted credential now uses oauth_client=unified while
-retaining its proxy/profile metadata.
+retaining its proxy/profile metadata and installation identity (profile_id
+preserved, profile_missing false, disabled state unchanged).
 
 Google sign-in itself is interactive and must be completed by the operator
 with the exact account that owns the targeted credential; the router rejects a
@@ -123,6 +124,15 @@ def _credential_profile_id(credential: dict[str, Any]) -> str:
     profile = credential.get("client_profile")
     if isinstance(profile, dict):
         value = profile.get("profile_id")
+        if isinstance(value, str):
+            return value
+    return ""
+
+
+def _credential_profile_field(credential: dict[str, Any], key: str) -> str:
+    profile = credential.get("client_profile")
+    if isinstance(profile, dict):
+        value = profile.get(key)
         if isinstance(value, str):
             return value
     return ""
@@ -273,21 +283,59 @@ def verify_migrated(
         print(f"WARNING: credential {target_name!r} disappeared after login", file=sys.stderr)
         return False
     oauth = _oauth_client(current)
+    profile_id = _credential_profile_id(current)
+    target_profile_id = _credential_profile_id(target)
+    target_disabled = bool(target.get("disabled"))
+    current_disabled = bool(current.get("disabled"))
     print(f"  verified file: {target_name}")
     print(f"  email: {_credential_email(current)}")
     print(f"  oauth_client: {oauth}")
-    print(f"  profile_id: {_credential_profile_id(current)}")
-    print(f"  disabled: {bool(current.get('disabled'))}")
+    print(f"  profile_id: {profile_id}")
+    print(f"  disabled: {current_disabled}")
     if previous_proxy_note:
         print(f"  proxy note: {previous_proxy_note}")
+    verified = True
     if oauth != "unified":
         print(
             f"WARNING: {target_name!r} still reports oauth_client={oauth!r}; "
             "check the login callback/status before using this account.",
             file=sys.stderr,
         )
-        return False
-    return True
+        verified = False
+    if not profile_id or bool(current.get("profile_missing")):
+        print(
+            f"WARNING: {target_name!r} has no valid client_profile after login; "
+            "device identity/profile metadata is missing.",
+            file=sys.stderr,
+        )
+        verified = False
+    elif target_profile_id and profile_id != target_profile_id:
+        print(
+            f"WARNING: {target_name!r} changed client_profile id from {target_profile_id!r} "
+            f"to {profile_id!r}; installation identity may have been replaced.",
+            file=sys.stderr,
+        )
+        verified = False
+    if profile_id and not bool(current.get("profile_missing")):
+        for field_name in ("installation_id", "installation_uuid", "machine_id", "generated_at"):
+            expected_value = _credential_profile_field(target, field_name)
+            actual_value = _credential_profile_field(current, field_name)
+            if expected_value and actual_value != expected_value:
+                print(
+                    f"WARNING: {target_name!r} changed client_profile.{field_name} "
+                    f"from {expected_value!r} to {actual_value!r}; installation identity "
+                    "may have been replaced.",
+                    file=sys.stderr,
+                )
+                verified = False
+    if current_disabled != target_disabled:
+        print(
+            f"WARNING: {target_name!r} disabled state changed from {target_disabled} "
+            f"to {current_disabled} during recovery.",
+            file=sys.stderr,
+        )
+        verified = False
+    return verified
 
 
 def migrate_one(

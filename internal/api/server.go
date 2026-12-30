@@ -57,15 +57,17 @@ type Server struct {
 	muxHTTPListener *muxListener
 
 	// handlers contains the API handlers for processing requests.
-	handlers                   *handlers.BaseAPIHandler
-	codexLiveHandler           *codexlive.Handler
-	museCodeHandler            *musecode.Handler
-	tunnelHub                  *wstunnel.Hub
-	nativeIngressGate          nativeIngressConcurrencyGate
-	nativeIngressTelemetryGate nativeIngressConcurrencyGate
-	nativeIngressAffinity      nativeIngressAffinityState
-	nativeIngressTrajectoryMu  sync.Mutex
-	nativeIngressTrajectories  *nativeIngressTrajectoryStore
+	handlers                    *handlers.BaseAPIHandler
+	codexLiveHandler            *codexlive.Handler
+	museCodeHandler             *musecode.Handler
+	tunnelHub                   *wstunnel.Hub
+	nativeIngressGate           nativeIngressConcurrencyGate
+	nativeIngressTelemetryGate  nativeIngressConcurrencyGate
+	nativeIngressPacingWaitGate nativeIngressConcurrencyGate
+	nativeIngressAccountLimiter nativeIngressAccountLimiter
+	nativeIngressAffinity       nativeIngressAffinityState
+	nativeIngressTrajectoryMu   sync.Mutex
+	nativeIngressTrajectories   *nativeIngressTrajectoryStore
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex

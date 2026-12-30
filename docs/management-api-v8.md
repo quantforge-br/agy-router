@@ -207,11 +207,17 @@ retain the corresponding business operation's fields.
 
 ## Credential model aliases
 
-`POST /credentials/migrate-profiles` takes `{"ids":["<id>"],"cli_version":"<version>"}`.
+`POST /credentials/migrate-profiles` takes
+`{"ids":["<id>"],"cli_version":"<version>","os_type":"<optional>","arch":"<optional>"}`.
 It changes the CLI version, changelist, and release digest together and preserves
-the installation IDs, profile ID, and OAuth client. Unlisted accounts are not
-changed; to roll back, send the previous version. The response lists `updated`,
-`unchanged`, and `failed` accounts, with status 409 when any account failed.
+the installation IDs, profile ID, and OAuth client. `os_type` and `arch` are
+optional but must be provided together; use them to move an account to another
+approved platform tuple (for example `darwin`/`arm64` or `windows`/`amd64` on
+1.6.6). Unlisted accounts are not changed; to roll back, send the previous
+version and platform tuple. The response lists `updated`, `unchanged`, and
+`failed` accounts, with status 409 when any account failed. Deterministic
+platform distribution and the shim pin-assertion compatibility rule are
+documented in `docs/antigravity-profile-diversity.md`.
 
 `POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
 array of objects or `null`. The canonical field takes precedence over the legacy

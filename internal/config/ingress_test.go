@@ -20,6 +20,8 @@ func TestIngressConfigParseAndEnvironmentResolution(t *testing.T) {
   pool:
     - auth-a
     - auth-b
+  max-concurrent-account: 3
+  min-interval: 250ms
 `
 	cfg, errParse := ParseConfigBytes([]byte(input))
 	if errParse != nil {
@@ -31,9 +33,21 @@ func TestIngressConfigParseAndEnvironmentResolution(t *testing.T) {
 	if pool := cfg.IngressPool(); len(pool) != 2 || pool[0] != "auth-a" || pool[1] != "auth-b" {
 		t.Fatalf("IngressPool = %v", pool)
 	}
+	if cfg.Ingress.MaxConcurrentAccount != 3 || cfg.Ingress.MinInterval != "250ms" {
+		t.Fatalf("ingress pacing config = %+v", cfg.Ingress)
+	}
+	if got := cfg.EffectiveIngressMaxConcurrentAccount(); got != 3 {
+		t.Fatalf("EffectiveIngressMaxConcurrentAccount = %d, want 3", got)
+	}
+	if got := cfg.EffectiveIngressMinInterval(); got != 250*time.Millisecond {
+		t.Fatalf("EffectiveIngressMinInterval = %s, want 250ms", got)
+	}
 	cloned := cfg.CloneForRuntime()
 	if cloned.Ingress.Header != cfg.Ingress.Header || len(cloned.Ingress.Pool) != 2 {
 		t.Fatalf("clone lost ingress config: %+v", cloned.Ingress)
+	}
+	if cloned.Ingress.MaxConcurrentAccount != 3 || cloned.Ingress.MinInterval != "250ms" {
+		t.Fatalf("clone lost ingress pacing config: %+v", cloned.Ingress)
 	}
 	cfg.Ingress.KeyFile = keyFile
 	if got, errGet := cfg.EffectiveIngressKey(); errGet != nil || got != "file-key" {
@@ -85,7 +99,7 @@ func TestIngressSectionSurvivesV8MigrationAndValidation(t *testing.T) {
 	if errWrite := os.WriteFile(keyFile, []byte("file-key\n"), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
-	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Custom-Ingress\n  key-file: " + keyFile + "\n  pool: [auth-a]\n  max-body-bytes: 1048576\n  max-concurrent: 2\n  queue-wait-seconds: 7\n")
+	raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  enabled: true\n  header: X-Custom-Ingress\n  key-file: " + keyFile + "\n  pool: [auth-a]\n  max-body-bytes: 1048576\n  max-concurrent: 2\n  max-concurrent-account: 3\n  min-interval: 250ms\n  queue-wait-seconds: 7\n")
 	if errValidate := ValidateV8Config(raw); errValidate != nil {
 		t.Fatalf("ValidateV8Config: %v", errValidate)
 	}
@@ -103,12 +117,57 @@ func TestIngressSectionSurvivesV8MigrationAndValidation(t *testing.T) {
 	if !cfg.Ingress.IsEnabled() || cfg.Ingress.Header != "X-Custom-Ingress" || cfg.Ingress.KeyFile != keyFile {
 		t.Fatalf("ingress lost after parse: %+v", cfg.Ingress)
 	}
-	if cfg.Ingress.MaxBodyBytes != 1048576 || cfg.Ingress.MaxConcurrent != 2 || cfg.Ingress.QueueWaitSeconds != 7 {
+	if cfg.Ingress.MaxBodyBytes != 1048576 || cfg.Ingress.MaxConcurrent != 2 || cfg.Ingress.QueueWaitSeconds != 7 ||
+		cfg.Ingress.MaxConcurrentAccount != 3 || cfg.Ingress.MinInterval != "250ms" {
 		t.Fatalf("ingress limits lost after parse: %+v", cfg.Ingress)
 	}
 	invalid := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  unknown-field: true\n")
 	if errValidate := ValidateV8Config(invalid); errValidate == nil {
 		t.Fatal("ValidateV8Config accepted unknown ingress field")
+	}
+}
+
+func TestEffectiveIngressAccountPacingAndValidation(t *testing.T) {
+	cfg := &Config{}
+	if got := cfg.EffectiveIngressMaxConcurrentAccount(); got != DefaultIngressMaxConcurrentAccount {
+		t.Fatalf("default EffectiveIngressMaxConcurrentAccount = %d, want %d", got, DefaultIngressMaxConcurrentAccount)
+	}
+	if got := cfg.EffectiveIngressMinInterval(); got != DefaultIngressMinInterval {
+		t.Fatalf("default EffectiveIngressMinInterval = %s, want %s", got, DefaultIngressMinInterval)
+	}
+
+	cfg.Ingress.MaxConcurrentAccount = 5
+	cfg.Ingress.MinInterval = "150ms"
+	if got := cfg.EffectiveIngressMaxConcurrentAccount(); got != 5 {
+		t.Fatalf("EffectiveIngressMaxConcurrentAccount = %d, want 5", got)
+	}
+	if got := cfg.EffectiveIngressMinInterval(); got != 150*time.Millisecond {
+		t.Fatalf("EffectiveIngressMinInterval = %s, want 150ms", got)
+	}
+	if errValidate := cfg.Ingress.Validate(); errValidate != nil {
+		t.Fatalf("Validate() error = %v", errValidate)
+	}
+
+	cfg.Ingress.MaxConcurrentAccount = -1
+	cfg.Ingress.MinInterval = "0"
+	if got := cfg.EffectiveIngressMaxConcurrentAccount(); got != 0 {
+		t.Fatalf("disabled EffectiveIngressMaxConcurrentAccount = %d, want 0", got)
+	}
+	if got := cfg.EffectiveIngressMinInterval(); got != 0 {
+		t.Fatalf("disabled EffectiveIngressMinInterval = %s, want 0", got)
+	}
+	if errValidate := cfg.Ingress.Validate(); errValidate != nil {
+		t.Fatalf("Validate(0) error = %v", errValidate)
+	}
+
+	for _, invalid := range []string{"soon", "-1s"} {
+		raw := []byte("config-version: 8\nserver: {port: 8317}\ningress:\n  min-interval: " + invalid + "\n")
+		if errParse, errParseErr := ParseConfigBytes(raw); errParseErr == nil || errParse != nil {
+			t.Fatalf("ParseConfigBytes(min-interval=%q) = (%v, %v), want validation error", invalid, errParse, errParseErr)
+		}
+		if errValidate := ValidateV8Config(raw); errValidate == nil {
+			t.Fatalf("ValidateV8Config(min-interval=%q) succeeded, want error", invalid)
+		}
 	}
 }
 

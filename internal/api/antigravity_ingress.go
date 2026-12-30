@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -139,6 +140,18 @@ func writeNativeError(c *gin.Context, status int, message string) {
 	c.JSON(status, gin.H{"error": gin.H{"code": status, "message": message, "status": statusText}})
 }
 
+func writeNativePacingError(c *gin.Context, message string, retryAfter time.Duration) {
+	seconds := 1
+	if retryAfter > 0 {
+		seconds = int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+	}
+	c.Header("Retry-After", fmt.Sprintf("%d", seconds))
+	writeNativeError(c, http.StatusTooManyRequests, message)
+}
+
 func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	if s == nil || c == nil || c.Request == nil || c.Request.URL == nil {
 		return
@@ -193,7 +206,59 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
 		return
 	}
-	defer gate.release()
+	gateHeld := true
+	releaseGate := func() {
+		if gateHeld {
+			gate.release()
+			gateHeld = false
+		}
+	}
+	acquireGate := func() bool {
+		if gateHeld {
+			return true
+		}
+		if !gate.acquire(c.Request.Context(), limit, cfg.EffectiveIngressQueueWait()) {
+			return false
+		}
+		gateHeld = true
+		return true
+	}
+	defer releaseGate()
+	var releaseAccountSlot func()
+	defer func() {
+		if releaseAccountSlot != nil {
+			releaseAccountSlot()
+			releaseAccountSlot = nil
+		}
+	}()
+	acquireAccountSlot := func(accountID string) (func(), time.Duration, error, func()) {
+		maxConcurrentAccount := cfg.EffectiveIngressMaxConcurrentAccount()
+		minInterval := cfg.EffectiveIngressMinInterval()
+		wait := cfg.EffectiveIngressQueueWait()
+		release, retryAfter, errPace := s.nativeIngressAccountLimiter.acquire(
+			c.Request.Context(), accountID, maxConcurrentAccount, minInterval, 0)
+		if !errors.Is(errPace, errNativeIngressAccountPaced) || wait <= 0 {
+			return release, retryAfter, errPace, nil
+		}
+		if !s.nativeIngressPacingWaitGate.acquire(c.Request.Context(), nativeIngressPacingWaitLimit, 0) {
+			return release, retryAfter, errPace, nil
+		}
+		releaseGate()
+		release, retryAfter, errPace = s.nativeIngressAccountLimiter.acquire(
+			c.Request.Context(), accountID, maxConcurrentAccount, minInterval, wait)
+		if errPace != nil {
+			return nil, retryAfter, errPace, s.nativeIngressPacingWaitGate.release
+		}
+		if !acquireGate() {
+			if release != nil {
+				release()
+			}
+			s.nativeIngressPacingWaitGate.release()
+			return nil, 0, errNativeIngressGateSaturated, nil
+		}
+		s.nativeIngressPacingWaitGate.release()
+		return release, retryAfter, nil, nil
+	}
 
 	start := time.Now()
 	body, errBody := readNativeIngressBody(c.Request, cfg.EffectiveIngressMaxBodyBytes())
@@ -207,7 +272,6 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	}
 	model := extractNativeIngressModel(body)
 	trajectoryID := extractNativeIngressTrajectoryID(body)
-	outboundBody, outboundContentEncoding := encodeNativeIngressBody(cfg, path, body)
 	pinAssertion := extractNativePinAssertion(c.Request.Header)
 	clientID := strings.TrimSpace(c.GetHeader("X-Agy-Client-Id"))
 	bodyHasSession := hasAntigravitySessionIdentity(body)
@@ -222,6 +286,7 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	if clientID != "" && strings.TrimSpace(selectionHeaders.Get("X-Session-ID")) == "" && statelessControl {
 		selectionHeaders.Set("X-Session-ID", "client:"+clientID)
 	}
+	bodySessionBound := bodyHasSession && s.nativeIngressBodySessionBound(manager, selectionHeaders, body, model)
 	var trajectoryOwnerAuthID string
 	if strings.TrimSpace(trajectoryID) != "" {
 		owner, errOwner := s.trajectoryStore().lookup(trajectoryID)
@@ -237,13 +302,14 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 		case statelessControl:
 			preferredAuthID = s.preferredNativeIngressClientAuth(clientID, clientBindingBound)
 		case bodyHasSession:
-			if !s.nativeIngressBodySessionBound(manager, selectionHeaders, body, model) {
+			if !bodySessionBound {
 				preferredAuthID = s.latestNativeIngressClientAuth(clientID)
 			}
 		case trajectoryID != "":
 			preferredAuthID = s.latestNativeIngressClientAuth(clientID)
 		}
 	}
+	affinityBound := trajectoryOwnerAuthID != "" || clientBindingBound || bodySessionBound || headerHasSession
 	executor, okExec := manager.Executor("antigravity")
 	if !okExec || executor == nil {
 		writeNativeError(c, http.StatusServiceUnavailable, "antigravity executor unavailable")
@@ -274,6 +340,23 @@ func (s *Server) handleAntigravityNativeIngress(c *gin.Context) {
 	tried := make(map[string]struct{})
 	var lastResponse *nativeIngressAttempt
 	var lastErr error
+	var lastRetryAfter time.Duration
+	type encodedNativeIngressBody struct {
+		decoded  []byte
+		encoded  []byte
+		encoding string
+	}
+	encodedBodies := make(map[string]encodedNativeIngressBody)
+	outboundBodyFor := func(selected *coreauth.Auth) ([]byte, []byte, string) {
+		accountProject := nativeIngressAccountProject(manager, selected)
+		if cached, ok := encodedBodies[accountProject]; ok {
+			return cached.decoded, cached.encoded, cached.encoding
+		}
+		decoded := nativeIngressBodyForProject(path, body, accountProject)
+		encoded, encoding := encodeNativeIngressBody(cfg, path, decoded)
+		encodedBodies[accountProject] = encodedNativeIngressBody{decoded: decoded, encoded: encoded, encoding: encoding}
+		return decoded, encoded, encoding
+	}
 
 selectionLoop:
 	for attempt := 0; ; attempt++ {
@@ -323,7 +406,11 @@ selectionLoop:
 					if status == 0 {
 						status = http.StatusBadGateway
 					}
-					writeNativeError(c, status, lastErr.Error())
+					if status == http.StatusTooManyRequests && lastRetryAfter > 0 {
+						writeNativePacingError(c, lastErr.Error(), lastRetryAfter)
+					} else {
+						writeNativeError(c, status, lastErr.Error())
+					}
 					return
 				}
 				status := http.StatusServiceUnavailable
@@ -383,6 +470,62 @@ selectionLoop:
 					selected = prepared
 				}
 			}
+			// Per-account admission pacing runs after selection and preparation
+			// and before reserving a trajectory or contacting upstream.
+			releaseSlot, retryAfter, errPace, releaseWait := acquireAccountSlot(selected.ID)
+			if errPace != nil {
+				if pendingClaimRelease != nil {
+					pendingClaimRelease()
+					pendingClaimRelease = nil
+				}
+				if c.Request.Context().Err() != nil {
+					if releaseWait != nil {
+						releaseWait()
+					}
+					return
+				}
+				if errors.Is(errPace, errNativeIngressGateSaturated) {
+					log.Warnf("antigravity ingress: at capacity while reacquiring global slot for pacing account path=%s limit=%d", path, limit)
+					c.Header("Retry-After", "1")
+					writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
+					return
+				}
+				pacedMessage := "antigravity account is rate-limited by ingress admission pacing"
+				pacedErr := &coreauth.Error{
+					Code:       "account_pacing",
+					Message:    pacedMessage,
+					HTTPStatus: http.StatusTooManyRequests,
+				}
+				if affinityBound {
+					if releaseWait != nil {
+						releaseWait()
+					}
+					writeNativePacingError(c, pacedMessage, retryAfter)
+					return
+				}
+				// Unbound traffic may try another eligible account without
+				// disturbing established conversation/client bindings.
+				if !acquireGate() {
+					if releaseWait != nil {
+						releaseWait()
+					}
+					if c.Request.Context().Err() != nil {
+						return
+					}
+					log.Warnf("antigravity ingress: at capacity while reacquiring global slot before failover path=%s limit=%d", path, limit)
+					c.Header("Retry-After", "1")
+					writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
+					return
+				}
+				if releaseWait != nil {
+					releaseWait()
+				}
+				tried[selected.ID] = struct{}{}
+				lastErr = pacedErr
+				lastRetryAfter = retryAfter
+				continue selectionLoop
+			}
+			releaseAccountSlot = releaseSlot
 			if strings.TrimSpace(trajectoryID) == "" {
 				break
 			}
@@ -410,6 +553,10 @@ selectionLoop:
 			// Another request or process won the first-owner race. Discard
 			// this candidate and select the actual owner before any upstream
 			// contact for this trajectory.
+			if releaseAccountSlot != nil {
+				releaseAccountSlot()
+				releaseAccountSlot = nil
+			}
 			tried[selected.ID] = struct{}{}
 			if _, alreadyTried := tried[owner]; alreadyTried {
 				writeNativeError(c, http.StatusConflict, nativeIngressTrajectoryUnavailableError(nil).Error())
@@ -421,11 +568,16 @@ selectionLoop:
 
 		alreadyRefreshed := false
 		for {
-			attemptResp, retryAuth, errAttempt := s.executeNativeIngressAttempt(c, cfg, manager, executor, selected, model, opts, body, outboundBody, outboundContentEncoding, alreadyRefreshed)
+			attemptDecodedBody, attemptOutboundBody, attemptContentEncoding := outboundBodyFor(selected)
+			attemptResp, retryAuth, errAttempt := s.executeNativeIngressAttempt(c, cfg, manager, executor, selected, model, opts, attemptDecodedBody, attemptOutboundBody, attemptContentEncoding, alreadyRefreshed)
 			if errAttempt != nil {
 				if c.Request.Context().Err() != nil {
 					writeNativeError(c, http.StatusGatewayTimeout, "client disconnected")
 					return
+				}
+				if releaseAccountSlot != nil {
+					releaseAccountSlot()
+					releaseAccountSlot = nil
 				}
 				lastErr = errAttempt
 				if strings.TrimSpace(trajectoryID) != "" && trajectoryOwnerAuthID != "" {
@@ -437,6 +589,30 @@ selectionLoop:
 				if strings.TrimSpace(trajectoryID) != "" && retryAuth.ID != trajectoryOwnerAuthID {
 					writeNativeError(c, http.StatusConflict, nativeIngressTrajectoryUnavailableError(nil).Error())
 					return
+				}
+				if retryAuth.ID != selected.ID {
+					if releaseAccountSlot != nil {
+						releaseAccountSlot()
+						releaseAccountSlot = nil
+					}
+					newRelease, retryAfter, errPace, releaseWait := acquireAccountSlot(retryAuth.ID)
+					if errPace != nil {
+						if releaseWait != nil {
+							releaseWait()
+						}
+						if c.Request.Context().Err() != nil {
+							return
+						}
+						if errors.Is(errPace, errNativeIngressGateSaturated) {
+							log.Warnf("antigravity ingress: at capacity while reacquiring global slot for retry account path=%s limit=%d", path, limit)
+							c.Header("Retry-After", "1")
+							writeNativeError(c, http.StatusServiceUnavailable, "native ingress at capacity")
+							return
+						}
+						writeNativePacingError(c, "antigravity account is rate-limited by ingress admission pacing", retryAfter)
+						return
+					}
+					releaseAccountSlot = newRelease
 				}
 				selected = retryAuth
 				s.rememberNativeIngressClientAffinity(clientID, selected.ID)
@@ -454,6 +630,10 @@ selectionLoop:
 				lastErr = attemptResp.err
 				if strings.TrimSpace(trajectoryID) != "" && trajectoryOwnerAuthID != "" {
 					delete(tried, trajectoryOwnerAuthID)
+				}
+				if releaseAccountSlot != nil {
+					releaseAccountSlot()
+					releaseAccountSlot = nil
 				}
 				break
 			}
@@ -503,7 +683,11 @@ selectionLoop:
 		if status == 0 {
 			status = http.StatusBadGateway
 		}
-		writeNativeError(c, status, lastErr.Error())
+		if status == http.StatusTooManyRequests && lastRetryAfter > 0 {
+			writeNativePacingError(c, lastErr.Error(), lastRetryAfter)
+		} else {
+			writeNativeError(c, status, lastErr.Error())
+		}
 		return
 	}
 	writeNativeError(c, http.StatusServiceUnavailable, "no eligible antigravity account")
@@ -619,6 +803,41 @@ func extractNativeIngressTrajectoryID(body []byte) string {
 		}
 	}
 	return ""
+}
+
+func nativeIngressAccountProject(manager *coreauth.Manager, auth *coreauth.Auth) string {
+	latest := latestAuthSnapshot(manager, auth)
+	if latest == nil || latest.Metadata == nil {
+		return ""
+	}
+	project, _ := latest.Metadata["project_id"].(string)
+	project = strings.TrimSpace(project)
+	if project == "" || antigravity.IsLocalAntigravityProjectID(project) {
+		return ""
+	}
+	return project
+}
+
+// nativeIngressBodyForProject rewrites only the top-level project string when
+// the selected account's project differs. Every other byte is preserved; when
+// no rewrite is needed the original body slice is returned unchanged.
+func nativeIngressBodyForProject(path string, body []byte, accountProject string) []byte {
+	accountProject = strings.TrimSpace(accountProject)
+	if accountProject == "" || len(body) == 0 || !strings.HasPrefix(path, "/v1internal:") || !ojson.ValidBytes(body) {
+		return body
+	}
+	current := ojson.GetBytesNoCopy(body, "project")
+	if !current.Exists() || current.Type != ojson.String {
+		return body
+	}
+	if strings.TrimSpace(current.String()) == accountProject {
+		return body
+	}
+	doc := ojson.NewDoc(body)
+	if errSet := doc.Set("project", accountProject); errSet != nil {
+		return body
+	}
+	return doc.Bytes()
 }
 
 func hasAntigravitySessionIdentity(body []byte) bool {

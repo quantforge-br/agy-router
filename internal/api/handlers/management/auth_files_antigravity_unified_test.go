@@ -163,6 +163,175 @@ func TestStartOAuthV8AntigravityUnifiedDefaultLoopbackFlow(t *testing.T) {
 	}
 }
 
+func TestStartOAuthV8AntigravityTargetedUnifiedRecoveryPreservesDeviceIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		email    = "recovery-parity@example.com"
+		subject  = "10001"
+		fileName = "antigravity-recovery-parity@example.com.json"
+	)
+	stub := &stubAntigravityUnifiedOAuthService{
+		stubAntigravityPKCEOAuthService: stubAntigravityPKCEOAuthService{
+			stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{
+				email:     email,
+				projectID: "aicode-consumers",
+			},
+		},
+	}
+	origFactory := newAntigravityOAuthService
+	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService { return stub }
+	t.Cleanup(func() { newAntigravityOAuthService = origFactory })
+
+	authDir := t.TempDir()
+	filePath := filepath.Join(authDir, fileName)
+	seedTime := time.Now().Add(-48 * time.Hour).UTC()
+	seedProfile, errProfile := antigravity.NewClientProfile(fileName, email, false, seedTime)
+	if errProfile != nil {
+		t.Fatalf("seed profile: %v", errProfile)
+	}
+	seedProfile, errProfile = seedProfile.WithRelease(antigravity.PreviousApprovedCLIVersion, seedTime)
+	if errProfile != nil {
+		t.Fatalf("seed profile previous release: %v", errProfile)
+	}
+	seedProfileRaw, errMarshalProfile := json.Marshal(seedProfile)
+	if errMarshalProfile != nil {
+		t.Fatalf("marshal seed profile: %v", errMarshalProfile)
+	}
+	var seedProfileMap map[string]any
+	if errUnmarshal := json.Unmarshal(seedProfileRaw, &seedProfileMap); errUnmarshal != nil {
+		t.Fatalf("unmarshal seed profile: %v", errUnmarshal)
+	}
+	initialDoc := map[string]any{
+		"type":           "antigravity",
+		"email":          email,
+		"access_token":   "legacy-access",
+		"refresh_token":  "legacy-refresh",
+		"proxy_url":      "http://127.0.0.1:8888",
+		"priority":       4,
+		"client_profile": seedProfileMap,
+	}
+	initialRaw, errMarshalInitial := json.Marshal(initialDoc)
+	if errMarshalInitial != nil {
+		t.Fatalf("marshal initial auth file: %v", errMarshalInitial)
+	}
+	if errWrite := os.WriteFile(filePath, initialRaw, 0o600); errWrite != nil {
+		t.Fatalf("write initial auth file: %v", errWrite)
+	}
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       fileName,
+		FileName: fileName,
+		Provider: "antigravity",
+		Metadata: initialDoc,
+		Attributes: map[string]string{
+			coreauth.AttributePath: filePath,
+		},
+	}); errRegister != nil {
+		t.Fatalf("register initial auth: %v", errRegister)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+
+	router := gin.New()
+	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.POST("/v8/management/oauth/callback", h.PostOAuthCallbackV8)
+	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
+
+	startRec := httptest.NewRecorder()
+	startReq := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url",
+		strings.NewReader(`{"provider":"antigravity","name":"`+fileName+`"}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		State        string `json:"state"`
+		TargetAuthID string `json:"target_auth_id"`
+		URL          string `json:"url"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal start response: %v", errUnmarshal)
+	}
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+	if startResp.TargetAuthID != fileName {
+		t.Fatalf("target_auth_id = %q, want %q", startResp.TargetAuthID, fileName)
+	}
+	parsedURL, errParse := url.Parse(startResp.URL)
+	if errParse != nil {
+		t.Fatalf("parse auth URL: %v", errParse)
+	}
+	if q := parsedURL.Query(); q.Get("client_id") != antigravity.UnifiedClientID || q.Get("scope") != antigravity.FlexibleAPIScope {
+		t.Fatalf("targeted unified auth params = %v", q)
+	}
+
+	callbackRec := httptest.NewRecorder()
+	callbackReq := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/callback",
+		strings.NewReader(`{"provider":"antigravity","state":"`+startResp.State+`","code":"unified-recovery-code"}`))
+	callbackReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(callbackRec, callbackReq)
+	if callbackRec.Code != http.StatusOK {
+		t.Fatalf("PostOAuthCallbackV8 status = %d, body = %s", callbackRec.Code, callbackRec.Body.String())
+	}
+	statusResp := pollOAuthStatusUntilDone(t, router, startResp.State)
+	if statusResp["status"] != "ok" || statusResp["saved"] != true || statusResp["adopted"] != true {
+		t.Fatalf("targeted recovery status = %#v, want ok/saved/adopted", statusResp)
+	}
+
+	entries, errReadDir := os.ReadDir(authDir)
+	if errReadDir != nil {
+		t.Fatalf("read auth dir: %v", errReadDir)
+	}
+	jsonFiles := 0
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			jsonFiles++
+		}
+	}
+	if jsonFiles != 1 {
+		t.Fatalf("auth dir has %d json files, want only the recovered target", jsonFiles)
+	}
+	rawSaved, errRead := os.ReadFile(filePath)
+	if errRead != nil {
+		t.Fatalf("read recovered file: %v", errRead)
+	}
+	var saved map[string]any
+	if errUnmarshal := json.Unmarshal(rawSaved, &saved); errUnmarshal != nil {
+		t.Fatalf("unmarshal recovered file: %v", errUnmarshal)
+	}
+	if saved[antigravity.OAuthClientMetadataKey] != antigravity.OAuthClientUnified ||
+		saved["access_token"] != "ag-unified-access-unified-recovery-code" {
+		t.Fatalf("targeted unified recovery metadata mismatch: %#v", saved)
+	}
+	if saved["proxy_url"] != "http://127.0.0.1:8888" || saved["priority"] != float64(4) {
+		t.Fatalf("targeted recovery lost operator fields: %#v", saved)
+	}
+	recoveredProfile, okRecovered := antigravity.ProfileForMetadata(saved)
+	if !okRecovered {
+		t.Fatalf("targeted recovery lost client_profile: %#v", saved["client_profile"])
+	}
+	if recoveredProfile.ProfileID != seedProfile.ProfileID ||
+		recoveredProfile.InstallationID != seedProfile.InstallationID ||
+		recoveredProfile.InstallationUUID != seedProfile.InstallationUUID ||
+		recoveredProfile.GeneratedAt != seedProfile.GeneratedAt {
+		t.Fatalf("targeted recovery changed device identity: got %+v, seed %+v", recoveredProfile, seedProfile)
+	}
+	if recoveredProfile.OAuthClient != antigravity.OAuthClientUnified ||
+		recoveredProfile.CLIVersion != antigravity.ApprovedCLIVersion ||
+		recoveredProfile.CL != antigravity.ApprovedCLIChangelist ||
+		recoveredProfile.PinnedReleaseSHA256 != antigravity.ApprovedReleaseSHA256 {
+		t.Fatalf("targeted recovery did not refresh release/oauth profile: %+v", recoveredProfile)
+	}
+	registered, okRegistered := manager.GetByID(fileName)
+	if !okRegistered || registered == nil {
+		t.Fatal("recovered credential was not adopted into the runtime manager")
+	}
+	if registered.Metadata[antigravity.OAuthClientMetadataKey] != antigravity.OAuthClientUnified {
+		t.Fatalf("runtime oauth_client = %v, want unified", registered.Metadata[antigravity.OAuthClientMetadataKey])
+	}
+}
+
 func TestRefreshAntigravityOAuthAccessTokenV0VsV8Isolation(t *testing.T) {
 	var gotForm url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

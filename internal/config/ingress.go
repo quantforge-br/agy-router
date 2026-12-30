@@ -20,6 +20,12 @@ const (
 	// DefaultIngressQueueWaitSeconds bounds how long a request waits for a free
 	// slot before it is rejected. Queued requests have not read their body yet.
 	DefaultIngressQueueWaitSeconds = 30
+	// DefaultIngressMaxConcurrentAccount caps simultaneous native ingress
+	// requests per selected credential.
+	DefaultIngressMaxConcurrentAccount = 2
+	// DefaultIngressMinInterval is the default minimum spacing between request
+	// admissions on the same credential.
+	DefaultIngressMinInterval = time.Second
 	// IngressTelemetryMaxConcurrent caps in-flight telemetry requests. They can
 	// take many seconds, so they use their own slots and never displace generation.
 	IngressTelemetryMaxConcurrent = 2
@@ -49,11 +55,30 @@ type IngressConfig struct {
 	// QueueWaitSeconds bounds the wait for a free slot (default 30). Negative
 	// values reject excess requests immediately.
 	QueueWaitSeconds int `yaml:"queue-wait-seconds,omitempty" json:"queue-wait-seconds,omitempty"`
+	// MaxConcurrentAccount caps simultaneous native ingress requests per
+	// selected credential (default 2). Negative values disable the per-account
+	// cap.
+	MaxConcurrentAccount int `yaml:"max-concurrent-account,omitempty" json:"max-concurrent-account,omitempty"`
+	// MinInterval is the minimum spacing between request admissions on the same
+	// credential (default "1s"). Set "0" to disable per-account pacing.
+	MinInterval string `yaml:"min-interval,omitempty" json:"min-interval,omitempty"`
 }
 
 // IsEnabled reports whether the native ingress is enabled (default true).
 func (c IngressConfig) IsEnabled() bool {
 	return c.Enabled == nil || *c.Enabled
+}
+
+// Validate checks ingress settings before they are applied.
+func (c IngressConfig) Validate() error {
+	raw := strings.TrimSpace(c.MinInterval)
+	if raw == "" {
+		return nil
+	}
+	if d, errParse := time.ParseDuration(raw); errParse != nil || d < 0 {
+		return fmt.Errorf("invalid ingress.min-interval %q: expected a non-negative Go duration", c.MinInterval)
+	}
+	return nil
 }
 
 // EffectiveHeader returns the configured or default ingress header name.
@@ -178,6 +203,31 @@ func (c *Config) EffectiveIngressMaxConcurrent() int {
 		return c.Ingress.MaxConcurrent
 	}
 	return DefaultIngressMaxConcurrent
+}
+
+// EffectiveIngressMaxConcurrentAccount returns the configured per-credential
+// native ingress concurrency cap. Zero selects the default; negative disables
+// the per-account cap.
+func (c *Config) EffectiveIngressMaxConcurrentAccount() int {
+	if c == nil || c.Ingress.MaxConcurrentAccount == 0 {
+		return DefaultIngressMaxConcurrentAccount
+	}
+	if c.Ingress.MaxConcurrentAccount < 0 {
+		return 0
+	}
+	return c.Ingress.MaxConcurrentAccount
+}
+
+// EffectiveIngressMinInterval returns the minimum spacing between request
+// admissions on one credential. Zero disables per-account pacing.
+func (c *Config) EffectiveIngressMinInterval() time.Duration {
+	if c == nil || strings.TrimSpace(c.Ingress.MinInterval) == "" {
+		return DefaultIngressMinInterval
+	}
+	if d, errParse := time.ParseDuration(strings.TrimSpace(c.Ingress.MinInterval)); errParse == nil && d >= 0 {
+		return d
+	}
+	return DefaultIngressMinInterval
 }
 
 // EffectiveIngressQueueWait returns how long a request may wait for a free slot.

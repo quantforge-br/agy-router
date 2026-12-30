@@ -99,6 +99,12 @@ func ingressTestAuth(t *testing.T, id, token, oauthClient string) *coreauth.Auth
 
 func newIngressTestServer(t *testing.T, cfg *config.Config, manager *coreauth.Manager, upstreamURL string, decorator httptransport.Decorator) *httptest.Server {
 	t.Helper()
+	ts, _ := newIngressTestServerWithState(t, cfg, manager, upstreamURL, decorator)
+	return ts
+}
+
+func newIngressTestServerWithState(t *testing.T, cfg *config.Config, manager *coreauth.Manager, upstreamURL string, decorator httptransport.Decorator) (*httptest.Server, *Server) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	if cfg != nil && strings.TrimSpace(cfg.AuthDir) == "" {
 		cfg.AuthDir = t.TempDir()
@@ -136,7 +142,7 @@ func newIngressTestServer(t *testing.T, cfg *config.Config, manager *coreauth.Ma
 	}
 	server.nativeIngressTrajectories = newNativeIngressTrajectoryStore(cfg)
 	engine.NoRoute(server.pluginManagementNoRoute)
-	return httptest.NewServer(engine)
+	return httptest.NewServer(engine), server
 }
 
 func ingressConfig(upstreamURL string) *config.Config {
@@ -144,6 +150,9 @@ func ingressConfig(upstreamURL string) *config.Config {
 	cfg.Ingress.Key = "ingress-secret"
 	cfg.Ingress.Header = "X-Agy-Ingress-Key"
 	cfg.Ingress.KeyFile = ""
+	// Per-account pacing has dedicated tests; keep unrelated ingress tests fast.
+	cfg.Ingress.MinInterval = "0"
+	cfg.Ingress.MaxConcurrentAccount = -1
 	return cfg
 }
 
@@ -234,8 +243,8 @@ func TestNativeIngressForwardsRawRequestWithProfileHeaders(t *testing.T) {
 		"X-Agy-Ingress-Key": "ingress-secret",
 		"Content-Type":      "application/json",
 		"Authorization":     "Bearer local-cli-token",
-		"X-Agy-CLI-Version": "1.6.5",
-		"X-Agy-CLI-Cl":      "1054234221",
+		"X-Agy-CLI-Version": "1.6.6",
+		"X-Agy-CLI-Cl":      "1054886655",
 		"Connection":        "close",
 	})
 	body, _ := io.ReadAll(resp.Body)
@@ -1361,29 +1370,31 @@ func TestNativeIngressRoutesEachReleaseToItsOwnAccounts(t *testing.T) {
 	}))
 	defer upstream.Close()
 	cfg := ingressConfig(upstream.URL)
-	accounts := map[string]string{
-		antigravity.PreviousApprovedCLIVersion: "auth-previous",
-		antigravity.RetainedApprovedCLIVersion: "auth-retained",
-		antigravity.ApprovedCLIVersion:         "auth-current",
+	accounts := []struct{ id, version, osType, arch string }{
+		{"auth-previous", antigravity.PreviousApprovedCLIVersion, "linux", "amd64"},
+		{"auth-retained", antigravity.RetainedApprovedCLIVersion, "linux", "amd64"},
+		{"auth-current", antigravity.ApprovedCLIVersion, "linux", "amd64"},
+		// These share version and changelist with auth-current; only the release
+		// digest tells the platforms apart.
+		{"auth-darwin", antigravity.ApprovedCLIDarwinARM64Version, "darwin", "arm64"},
+		{"auth-windows", antigravity.ApprovedCLIWindowsAMD64Version, "windows", "amd64"},
 	}
 	auths := make([]*coreauth.Auth, 0, len(accounts))
-	profiles := make(map[string]antigravity.ClientProfile, len(accounts))
-	for version, id := range accounts {
-		profile, errProfile := antigravity.NewClientProfile(id, id+"@example.com", true, time.Now())
+	profiles := make([]antigravity.ClientProfile, 0, len(accounts))
+	for _, account := range accounts {
+		profile, errProfile := antigravity.NewClientProfileForPlatform(account.id, account.id+"@example.com", true, account.version, account.osType, account.arch, time.Now())
 		if errProfile != nil {
 			t.Fatal(errProfile)
 		}
-		if profile, errProfile = profile.WithRelease(version, time.Now()); errProfile != nil {
-			t.Fatal(errProfile)
-		}
-		auth := ingressTestAuth(t, id, "token-"+id, antigravity.OAuthClientUnified)
+		auth := ingressTestAuth(t, account.id, "token-"+account.id, antigravity.OAuthClientUnified)
 		auth.Metadata["client_profile"] = profile
 		auths = append(auths, auth)
-		profiles[version] = profile
+		profiles = append(profiles, profile)
 	}
 	router := newIngressTestServer(t, cfg, newIngressTestManager(t, cfg, auths...), upstream.URL, nil)
 	defer router.Close()
-	for version, profile := range profiles {
+	for index, profile := range profiles {
+		id := accounts[index].id
 		resp := doIngressRequest(t, router.URL, http.MethodPost, "/v1internal:loadCodeAssist", []byte(`{}`), map[string]string{
 			"X-Agy-Ingress-Key": "ingress-secret",
 			"X-Agy-CLI-Version": profile.CLIVersion,
@@ -1392,11 +1403,11 @@ func TestNativeIngressRoutesEachReleaseToItsOwnAccounts(t *testing.T) {
 		})
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Agy-Account-Id") != accounts[version] {
-			t.Fatalf("%s: status=%d account=%q body=%s", version, resp.StatusCode, resp.Header.Get("X-Agy-Account-Id"), body)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Agy-Account-Id") != id {
+			t.Fatalf("%s: status=%d account=%q body=%s", id, resp.StatusCode, resp.Header.Get("X-Agy-Account-Id"), body)
 		}
 		if got := <-agents; got != profile.UserAgent() {
-			t.Fatalf("%s: upstream User-Agent=%q want %q", version, got, profile.UserAgent())
+			t.Fatalf("%s: upstream User-Agent=%q want %q", id, got, profile.UserAgent())
 		}
 	}
 }

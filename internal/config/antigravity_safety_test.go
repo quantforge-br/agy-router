@@ -29,6 +29,13 @@ func TestAntigravitySafetyWarnings(t *testing.T) {
 		if cfg.Antigravity.RequireInferenceVerification == nil || !*cfg.Antigravity.RequireInferenceVerification {
 			t.Fatal("default require-inference-verification is not enabled")
 		}
+		if cfg.Antigravity.GzipRequestMinBytes != nil {
+			t.Fatalf("default gzip-request-min-bytes = %v, want nil (-1 disabled)", *cfg.Antigravity.GzipRequestMinBytes)
+		}
+		cloned := cfg.CloneForRuntime()
+		if cloned.Antigravity.GzipRequestMinBytes != nil {
+			t.Fatalf("cloned default gzip-request-min-bytes = %v, want nil (-1 disabled)", *cloned.Antigravity.GzipRequestMinBytes)
+		}
 	})
 
 	t.Run("safe baseline emits no warnings", func(t *testing.T) {

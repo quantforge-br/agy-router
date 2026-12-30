@@ -2,6 +2,8 @@ package antigravity
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,12 +34,151 @@ func TestNewClientProfileIsValidUniqueAndMatchesOfficialUA(t *testing.T) {
 	if first.OAuthClient != OAuthClientUnified || second.OAuthClient != OAuthClientConsumer {
 		t.Fatalf("oauth_client = %q/%q", first.OAuthClient, second.OAuthClient)
 	}
-	const wantUA = "antigravity/cli/1.6.5 (aidev_client; os_type=linux; arch=amd64; cl=1054234221; auth_method=consumer)"
+	const wantUA = "antigravity/cli/1.6.6 (aidev_client; os_type=linux; arch=amd64; cl=1054886655; auth_method=consumer)"
 	if got := first.UserAgent(); got != wantUA {
 		t.Fatalf("UserAgent = %q, want %q", got, wantUA)
 	}
 	if got := DefaultCLIUserAgent(); got != wantUA {
 		t.Fatalf("DefaultCLIUserAgent = %q, want %q", got, wantUA)
+	}
+}
+
+func TestClientProfilePlatformDiversityTuples(t *testing.T) {
+	seedTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	updatedAt := seedTime.Add(24 * time.Hour)
+	linux, errLinux := NewClientProfile("auth-platform", "platform@example.com", true, seedTime)
+	if errLinux != nil {
+		t.Fatalf("NewClientProfile: %v", errLinux)
+	}
+	cases := []struct {
+		name    string
+		version string
+		osType  string
+		arch    string
+		cl      string
+		sha256  string
+		wantUA  string
+	}{
+		{
+			name:    "darwin_arm64",
+			version: ApprovedCLIDarwinARM64Version,
+			osType:  "darwin",
+			arch:    "arm64",
+			cl:      ApprovedCLIDarwinARM64Changelist,
+			sha256:  ApprovedCLIDarwinARM64SHA256,
+			wantUA:  "antigravity/cli/1.6.6 (aidev_client; os_type=darwin; arch=arm64; cl=1054886655; auth_method=consumer)",
+		},
+		{
+			name:    "windows_amd64",
+			version: ApprovedCLIWindowsAMD64Version,
+			osType:  "windows",
+			arch:    "amd64",
+			cl:      ApprovedCLIWindowsAMD64Changelist,
+			sha256:  ApprovedCLIWindowsAMD64SHA256,
+			wantUA:  "antigravity/cli/1.6.6 (aidev_client; os_type=windows; arch=amd64; cl=1054886655; auth_method=consumer)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			profile, errProfile := NewClientProfileForPlatform("auth-platform", "platform@example.com", true, tc.version, tc.osType, tc.arch, seedTime)
+			if errProfile != nil {
+				t.Fatalf("NewClientProfileForPlatform: %v", errProfile)
+			}
+			if errValidate := profile.Validate(); errValidate != nil {
+				t.Fatalf("Validate: %v", errValidate)
+			}
+			if profile.CLIVersion != tc.version || profile.CL != tc.cl || profile.OSType != tc.osType ||
+				profile.Arch != tc.arch || profile.PinnedReleaseSHA256 != tc.sha256 {
+				t.Fatalf("unexpected approved tuple: %+v", profile)
+			}
+			if profile.UserAgent() != tc.wantUA {
+				t.Fatalf("UserAgent = %q, want %q", profile.UserAgent(), tc.wantUA)
+			}
+
+			migrated, errMigrate := linux.WithPlatformRelease(tc.version, tc.osType, tc.arch, updatedAt)
+			if errMigrate != nil {
+				t.Fatalf("WithPlatformRelease: %v", errMigrate)
+			}
+			if migrated.ProfileID != linux.ProfileID ||
+				migrated.InstallationID != linux.InstallationID ||
+				migrated.InstallationUUID != linux.InstallationUUID ||
+				migrated.MachineID != linux.MachineID ||
+				migrated.GeneratedAt != linux.GeneratedAt ||
+				migrated.OAuthClient != linux.OAuthClient {
+				t.Fatalf("platform migration changed device identity: got %+v, seed %+v", migrated, linux)
+			}
+			if migrated.CLIVersion != tc.version || migrated.CL != tc.cl || migrated.OSType != tc.osType ||
+				migrated.Arch != tc.arch || migrated.PinnedReleaseSHA256 != tc.sha256 ||
+				migrated.UpdatedAt != updatedAt.Format(time.RFC3339) {
+				t.Fatalf("platform migration did not update release tuple: %+v", migrated)
+			}
+			if errValidate := migrated.Validate(); errValidate != nil {
+				t.Fatalf("migrated profile invalid: %v", errValidate)
+			}
+			if got := migrated.UserAgent(); got != tc.wantUA {
+				t.Fatalf("migrated UserAgent = %q, want %q", got, tc.wantUA)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		osType  string
+		arch    string
+	}{
+		{name: "darwin_with_linux_only_release", version: PreviousApprovedCLIVersion, osType: "darwin", arch: "arm64"},
+		{name: "linux_arm64_unapproved", version: ApprovedCLIVersion, osType: "linux", arch: "arm64"},
+		{name: "windows_arm64_unapproved", version: ApprovedCLIWindowsAMD64Version, osType: "windows", arch: "arm64"},
+		{name: "darwin_amd64_unapproved", version: ApprovedCLIDarwinARM64Version, osType: "darwin", arch: "amd64"},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, errRelease := linux.WithPlatformRelease(tc.version, tc.osType, tc.arch, updatedAt); !errors.Is(errRelease, ErrUnapprovedCLIRelease) {
+				t.Fatalf("WithPlatformRelease(%s/%s/%s) error = %v, want ErrUnapprovedCLIRelease", tc.version, tc.osType, tc.arch, errRelease)
+			}
+		})
+	}
+}
+
+func TestPlanClientProfileDistributionDeterministicAndApproved(t *testing.T) {
+	ids := make([]string, 0, 200)
+	for i := 0; i < 200; i++ {
+		ids = append(ids, fmt.Sprintf("account-%03d", i))
+	}
+	first, errFirst := PlanClientProfileDistribution(ids)
+	if errFirst != nil {
+		t.Fatalf("PlanClientProfileDistribution: %v", errFirst)
+	}
+	second, errSecond := PlanClientProfileDistribution(ids)
+	if errSecond != nil {
+		t.Fatalf("PlanClientProfileDistribution repeat: %v", errSecond)
+	}
+	if len(first) != len(ids) || !reflect.DeepEqual(first, second) {
+		t.Fatal("distribution plan is not deterministic")
+	}
+	counts := map[string]int{}
+	for index, assignment := range first {
+		if assignment.AuthID != ids[index] {
+			t.Fatalf("assignment[%d] authID = %q, want %q", index, assignment.AuthID, ids[index])
+		}
+		release, ok := findApprovedCLIProfileByPlatform(assignment.Version, assignment.OSType, assignment.Arch, assignment.AuthMethod)
+		if !ok || release.cl != assignment.Changelist || release.releaseSHA256 != assignment.PinnedReleaseSHA256 {
+			t.Fatalf("assignment is not an approved tuple: %+v", assignment)
+		}
+		counts[assignment.OSType+"/"+assignment.Arch]++
+	}
+	if counts["linux/amd64"] == 0 || counts["darwin/arm64"] == 0 || counts["windows/amd64"] == 0 {
+		t.Fatalf("distribution plan did not cover all targets: %v", counts)
+	}
+	single, errSingle := PlanClientProfileDistribution([]string{ids[42]})
+	if errSingle != nil || len(single) != 1 || !reflect.DeepEqual(single[0], first[42]) {
+		t.Fatalf("single-ID plan = %+v, want %+v", single, first[42])
+	}
+	if _, errInvalid := PlanClientProfileDistribution([]string{"valid-id", "   "}); errInvalid == nil {
+		t.Fatal("PlanClientProfileDistribution accepted an empty account ID")
+	}
+	if _, errInvalid := PlanClientProfileDistribution([]string{"duplicate-id", " duplicate-id "}); errInvalid == nil {
+		t.Fatal("PlanClientProfileDistribution accepted a duplicate account ID")
 	}
 }
 
@@ -128,7 +269,7 @@ func TestClientProfileWithReleasePreservesDeviceIdentity(t *testing.T) {
 	if errValidate := previous.Validate(); errValidate != nil {
 		t.Fatalf("previous release must stay approved: %v", errValidate)
 	}
-	const previousUA = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
+	const previousUA = "antigravity/cli/1.6.5 (aidev_client; os_type=linux; arch=amd64; cl=1054234221; auth_method=consumer)"
 	if got := previous.UserAgent(); got != previousUA {
 		t.Fatalf("previous UserAgent = %q, want %q", got, previousUA)
 	}
@@ -139,9 +280,16 @@ func TestClientProfileWithReleasePreservesDeviceIdentity(t *testing.T) {
 	if errValidate := retained.Validate(); errValidate != nil {
 		t.Fatalf("retained release must stay approved: %v", errValidate)
 	}
-	const retainedUA = "antigravity/cli/1.6.3 (aidev_client; os_type=linux; arch=amd64; cl=1050865876; auth_method=consumer)"
+	const retainedUA = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
 	if got := retained.UserAgent(); got != retainedUA {
 		t.Fatalf("retained UserAgent = %q, want %q", got, retainedUA)
+	}
+	earliest, errEarliest := current.WithRelease("1.6.3", created)
+	if errEarliest != nil {
+		t.Fatalf("WithRelease(1.6.3): %v", errEarliest)
+	}
+	if errValidate := earliest.Validate(); errValidate != nil {
+		t.Fatalf("1.6.3 must stay approved: %v", errValidate)
 	}
 
 	migrated, errMigrate := previous.WithRelease(ApprovedCLIVersion, upgraded)

@@ -122,6 +122,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if _, errIngressKey := cfg.EffectiveIngressKey(); errIngressKey != nil {
 		return nil, errIngressKey
 	}
+	if errIngress := cfg.Ingress.Validate(); errIngress != nil {
+		return nil, errIngress
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}

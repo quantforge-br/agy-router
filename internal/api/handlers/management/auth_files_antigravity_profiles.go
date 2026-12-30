@@ -37,6 +37,8 @@ func (h *Handler) MigrateAntigravityProfilesV8(c *gin.Context) {
 	var req struct {
 		IDs        []string `json:"ids"`
 		CLIVersion string   `json:"cli_version"`
+		OSType     string   `json:"os_type"`
+		Arch       string   `json:"arch"`
 	}
 	if errBind := c.ShouldBindJSON(&req); errBind != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errBind, http.StatusBadRequest), gin.H{"error": "invalid request body"})
@@ -46,7 +48,13 @@ func (h *Handler) MigrateAntigravityProfilesV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ids and cli_version are required"})
 		return
 	}
-	result := h.authManager.MigrateAntigravityProfiles(c.Request.Context(), req.IDs, req.CLIVersion)
+	osType := strings.TrimSpace(req.OSType)
+	arch := strings.TrimSpace(req.Arch)
+	if (osType == "") != (arch == "") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "os_type and arch must be provided together"})
+		return
+	}
+	result := h.authManager.MigrateAntigravityProfilesToPlatform(c.Request.Context(), req.IDs, req.CLIVersion, osType, arch)
 	status := http.StatusOK
 	if len(result.Failed) > 0 {
 		status = http.StatusConflict

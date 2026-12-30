@@ -124,16 +124,21 @@ func mergeExistingAntigravityClientProfile(target *Auth, existingMap map[string]
 		return
 	}
 	merged := existingProfile
-	merged.CLIVersion = targetProfile.CLIVersion
-	merged.CL = targetProfile.CL
-	merged.OSType = targetProfile.OSType
-	merged.Arch = targetProfile.Arch
-	merged.AuthMethod = targetProfile.AuthMethod
-	merged.OAuthClient = targetProfile.OAuthClient
-	merged.PinnedReleaseSHA256 = targetProfile.PinnedReleaseSHA256
-	if strings.TrimSpace(targetProfile.UpdatedAt) != "" {
-		merged.UpdatedAt = targetProfile.UpdatedAt
+	samePlatform := strings.EqualFold(existingProfile.OSType, targetProfile.OSType) &&
+		strings.EqualFold(existingProfile.Arch, targetProfile.Arch) &&
+		strings.EqualFold(existingProfile.AuthMethod, targetProfile.AuthMethod)
+	if samePlatform {
+		merged.CLIVersion = targetProfile.CLIVersion
+		merged.CL = targetProfile.CL
+		merged.OSType = targetProfile.OSType
+		merged.Arch = targetProfile.Arch
+		merged.AuthMethod = targetProfile.AuthMethod
+		merged.PinnedReleaseSHA256 = targetProfile.PinnedReleaseSHA256
+		if strings.TrimSpace(targetProfile.UpdatedAt) != "" {
+			merged.UpdatedAt = targetProfile.UpdatedAt
+		}
 	}
+	merged.OAuthClient = targetProfile.OAuthClient
 	encoded, errMarshal := json.Marshal(merged)
 	if errMarshal != nil {
 		return

@@ -96,6 +96,13 @@ type AntigravityProfileMigration struct {
 // the listed accounts are touched, so a release can be rolled out gradually and
 // rolled back by migrating to the previous version.
 func (m *Manager) MigrateAntigravityProfiles(ctx context.Context, ids []string, version string) AntigravityProfileMigration {
+	return m.MigrateAntigravityProfilesToPlatform(ctx, ids, version, "", "")
+}
+
+// MigrateAntigravityProfilesToPlatform moves the listed accounts to an
+// approved release/platform tuple while preserving each account's installation
+// identity. Empty osType/arch keep each profile's current platform.
+func (m *Manager) MigrateAntigravityProfilesToPlatform(ctx context.Context, ids []string, version, osType, arch string) AntigravityProfileMigration {
 	result := AntigravityProfileMigration{Updated: []string{}, Unchanged: []string{}, Failed: map[string]string{}}
 	if m == nil {
 		return result
@@ -105,6 +112,8 @@ func (m *Manager) MigrateAntigravityProfiles(ctx context.Context, ids []string, 
 	}
 	now := time.Now().UTC()
 	version = strings.TrimSpace(version)
+	osType = strings.TrimSpace(osType)
+	arch = strings.TrimSpace(arch)
 	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		if _, duplicate := seen[id]; duplicate {
@@ -124,10 +133,12 @@ func (m *Manager) MigrateAntigravityProfiles(ctx context.Context, ids []string, 
 			if !okProfile {
 				return errors.New("account has no valid client_profile")
 			}
-			if profile.CLIVersion == version {
+			if profile.CLIVersion == version &&
+				(osType == "" || strings.EqualFold(profile.OSType, osType)) &&
+				(arch == "" || strings.EqualFold(profile.Arch, arch)) {
 				return errAntigravityProfileUnchanged
 			}
-			migrated, errRelease := profile.WithRelease(version, now)
+			migrated, errRelease := profile.WithPlatformRelease(version, osType, arch, now)
 			if errRelease != nil {
 				return errRelease
 			}
