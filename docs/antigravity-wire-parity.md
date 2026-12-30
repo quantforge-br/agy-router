@@ -99,8 +99,17 @@ The router implements this sequence in `internal/auth/antigravity` and
 `Accept-Encoding` connection wrapper. Inference, OAuth login, refresh, AICode
 probes, and model discovery install it on their HTTP/1.1 transports so a
 credential does not present one ClientHello on generation and another on
-refresh/probes. HTTP(S) proxy tunnels still cannot use the uTLS dialer; the data
-plane rejects them fail-closed and production credential proxies are SOCKS5.
+refresh/probes. Transports with TLS callbacks that uTLS cannot represent
+faithfully (`VerifyConnection`), or with HTTP(S) proxy tunnels, fall back to
+standard crypto/tls; the data plane rejects HTTP(S) proxies fail-closed and
+production credential proxies are SOCKS5.
+
+The interactive SDK login (`AntigravityAuthenticator.Login`) keeps the native
+hosted redirect and requires `LoginOptions.Prompt` to accept the authorization
+code or callback URL; it fails early when no prompt is available. Legacy
+Consumer SDK helpers keep loopback redirect defaults so existing callback
+listeners continue to work, while Unified management/browser flows use the
+native redirect.
 
 ## Remaining known gaps
 

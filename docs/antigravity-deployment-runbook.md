@@ -113,14 +113,38 @@ the explicit pool is configured.
 
 ## Telemetry / aicode decision (P2.1)
 
-Decision: **Option A** is the current design. The local CLI keeps its direct
-local-account traffic (`aicode.googleapis.com/v1alpha:fetchConfig`,
-`play.googleapis.com/log` with the local keyring account), while the local CLI
-account is excluded from `ingress.pool` and the router sends no telemetry.
-Option B (loopback interception and Clearcut/client-metadata rewriting) remains
-deferred until the full Clearcut schema and field semantics are established;
-it must preserve unknown protobuf fields and use the selected account's
-`client_profile` (the same tuple used for the UA).
+Initial decision (2026-12-30): the local CLI keeps its direct local-account
+traffic (`play.googleapis.com/log` with the local keyring account), while the
+local CLI account is excluded from `ingress.pool` and the router sends no
+telemetry.
+
+Parity-audit update (2026-12-30, agy 1.6.6): this split leaves a **critical**
+correlation gap. Authenticated `/log` payloads contain `installation_id` and
+the same `cascade_id` / `trajectory_id` / `root_cascade_id` / `sessionId`
+carried by the generation body forwarded to a pool account, while pool accounts
+emit no telemetry at all. The updated design and recommended per-account `agy`
+sandbox are in `docs/antigravity-telemetry-isolation-design.md`; P0 telemetry
+isolation remains open (not implemented by the P1 OAuth/TLS changes).
+
+## P1 OAuth/TLS parity rollout (2026-12-30)
+
+- Router commits: `2f93ce3b6` (shared ordered uTLS for probes/OAuth),
+  `d3e12cc60` (native Unified redirect, token scopes, login UA/userinfo,
+  login-time `fetchLicenses` and `fetchAvailableModels`), `976a90feb`
+  (parity docs + telemetry isolation design), `a9e544b36`, `b15bd7b99` and
+  `b4a9a4281` (OCR fixes: login optional-timeout budget, refresh-token rotation,
+  final-scope fallback, `Dial`/`VerifyConnection`/empty-cipher TLS guards,
+  legacy loopback defaults, prompt validation and bare `4/…` code parsing).
+- Deployed commit `b4a9a4281039b7f96948c88157bf5165cb2fd255` in deployment
+  `UPQMoumcgFcq7wnVFIllC` (status done, container healthy, `/healthz` 200).
+  Production was unchanged: 23 profiles 1.6.6 linux/amd64, 20 enabled pool
+  accounts, 2 `inference_verified`, TOS pause file still
+  `1798679443000000000`.
+- OCR reviews: commit-range review found 9 findings, followed by commit
+  reviews finding 1 and 4 findings; all fixed, and the final commit review
+  returned 0 findings.
+- Still open: P0 telemetry isolation (design only), live verification/canary
+  after the TOS pause, and runtime capture for darwin/windows tuples.
 
 ## P3 account/proxy hygiene
 
