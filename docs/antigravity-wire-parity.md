@@ -64,3 +64,51 @@ Approved platform tuples and the deterministic distribution/migration plan are
 documented in `docs/antigravity-profile-diversity.md`. A profile's
 `cli_version`/`os_type`/`arch`/`cl`/`auth_method` fields render the UA; any
 future telemetry rewrite must read the same `ClientProfile` fields.
+
+## Login, refresh, and probe parity (agy 1.6.6)
+
+The native Unified login sequence measured from the official offline capture is:
+
+1. `accounts.google.com/o/oauth2/auth` with `client_id` `884354919052-…`,
+   `scope=https://www.googleapis.com/auth/flexible-api`, PKCE S256, and
+   `redirect_uri=https://antigravity.google/oauth-callback`.
+2. `POST oauth2.googleapis.com/token` (`authorization_code`) with the native
+   `redirect_uri` and `scope=openid https://www.googleapis.com/auth/userinfo.email`.
+3. Two Unified refreshes (`grant_type=refresh_token`): first with the base scope
+   set (`cloud-platform`, `userinfo.email`, `userinfo.profile`, `cclog`,
+   `experimentsandconfigs`), then with the AICode-inclusive set. Legacy consumer
+   refreshes omit `scope` entirely, matching the native consumer client.
+4. `GET businessaicode.googleapis.com/v1beta:fetchLicenses` with
+   `X-Aicode-Account-Track: business` and the short login UA.
+5. `GET www.googleapis.com/oauth2/v2/userinfo` (no query string).
+6. `POST daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` with the
+   short login UA and `X-Aicode-Account-Track: consumer` for Unified.
+7. `POST daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`.
+8. Login-time requests use the short UA (`antigravity/cli/1.6.6 (aidev_client;
+   os_type=…; arch=…; cl=1054886655)`); runtime inference and runtime probes use
+   the full UA with `auth_method=consumer`.
+
+The router implements this sequence in `internal/auth/antigravity` and
+`sdk/auth`; tests:
+`TestAntigravityLoginFlowParityMockTokenEndpoint`,
+`TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback`,
+`TestAntigravityUnifiedAuthURLAndExchangePKCES256`, and
+`TestStartOAuthV8AntigravityUnifiedNativeRedirectFlow`.
+
+`internal/antigravitytls` owns the ordered uTLS ClientHello and trailing
+`Accept-Encoding` connection wrapper. Inference, OAuth login, refresh, AICode
+probes, and model discovery install it on their HTTP/1.1 transports so a
+credential does not present one ClientHello on generation and another on
+refresh/probes. HTTP(S) proxy tunnels still cannot use the uTLS dialer; the data
+plane rejects them fail-closed and production credential proxies are SOCKS5.
+
+## Remaining known gaps
+
+- Local `agy` telemetry (`play.googleapis.com/log`) still leaves the host
+  directly with the local CLI account while generation exits through pool
+  accounts. See `docs/antigravity-telemetry-isolation-design.md` (P0 design);
+  this is not closed by the OAuth/TLS changes.
+- AICode `/v1alpha` probe paths and `X-Goog-Api-Client` remain dormant while
+  `aicode-endpoint-mode` stays `v1internal` (production default).
+- darwin/arm64 and windows/amd64 tuples are approved statically but have no
+  runtime wire/telemetry capture yet and are not assigned to production profiles.
