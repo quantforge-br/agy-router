@@ -14,7 +14,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/browser"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -33,7 +32,8 @@ func (AntigravityAuthenticator) RefreshLead() *time.Duration {
 	return new(30 * time.Minute)
 }
 
-// Login launches a local OAuth flow to obtain antigravity tokens and persists them.
+// Login launches the Unified OAuth flow with the native hosted redirect and
+// collects the authorization code or callback URL from LoginOptions.Prompt.
 func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *LoginOptions) (*coreauth.Auth, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("cliproxy auth: configuration is required")
@@ -43,11 +43,6 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	}
 	if opts == nil {
 		opts = &LoginOptions{}
-	}
-
-	callbackPort := antigravity.CallbackPort
-	if opts.CallbackPort > 0 {
-		callbackPort = opts.CallbackPort
 	}
 
 	authSvc := antigravity.NewAntigravityAuth(cfg, nil)
@@ -63,86 +58,55 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		return nil, fmt.Errorf("antigravity: failed to generate PKCE codes: %w", errPKCE)
 	}
 
-	srv, port, cbChan, errServer := startAntigravityCallbackServer(callbackPort, state)
-	if errServer != nil {
-		return nil, fmt.Errorf("antigravity: failed to start callback server: %w", errServer)
-	}
-	defer closeAntigravityCallbackServer(srv)
-
-	redirectURI := fmt.Sprintf("http://localhost:%d%s", port, antigravity.CallbackPath)
+	redirectURI := antigravity.NativeCallbackURI
 	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	if !opts.NoBrowser {
 		fmt.Println("Opening browser for antigravity authentication")
 		if !browser.IsAvailable() {
 			log.Warn("No browser available; please open the URL manually")
-			util.PrintSSHTunnelInstructions(port)
 			fmt.Printf("Visit the following URL to continue authentication:\n%s\n", authURL)
 		} else if errOpen := browser.OpenURL(authURL); errOpen != nil {
 			log.Warnf("Failed to open browser automatically: %v", errOpen)
-			util.PrintSSHTunnelInstructions(port)
 			fmt.Printf("Visit the following URL to continue authentication:\n%s\n", authURL)
 		}
 	} else {
-		util.PrintSSHTunnelInstructions(port)
 		fmt.Printf("Visit the following URL to continue authentication:\n%s\n", authURL)
 	}
 
-	fmt.Println("Waiting for antigravity authentication callback...")
+	if opts.Prompt == nil {
+		return nil, fmt.Errorf("antigravity: native OAuth callback requires LoginOptions.Prompt to submit the authorization code or callback URL")
+	}
 
-	var cbRes callbackResult
+	fmt.Println("Waiting for antigravity authentication callback...")
 	timeoutTimer := time.NewTimer(5 * time.Minute)
 	defer timeoutTimer.Stop()
 
-	var manualPromptTimer *time.Timer
-	var manualPromptC <-chan time.Time
-	if opts.Prompt != nil {
-		manualPromptTimer = time.NewTimer(15 * time.Second)
-		manualPromptC = manualPromptTimer.C
-		defer manualPromptTimer.Stop()
-	}
-
-	var manualInputCh <-chan string
-	var manualInputErrCh <-chan error
-
+	const promptText = "Paste the authorization code or callback URL: "
+	manualInputCh, manualInputErrCh := misc.AsyncPrompt(opts.Prompt, promptText)
+	var cbRes callbackResult
 waitForCallback:
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case res := <-cbChan:
-			cbRes = res
-			break waitForCallback
-		case <-manualPromptC:
-			manualPromptC = nil
-			if manualPromptTimer != nil {
-				manualPromptTimer.Stop()
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case res := <-cbChan:
-				cbRes = res
-				break waitForCallback
-			default:
-			}
-			manualInputCh, manualInputErrCh = misc.AsyncPrompt(opts.Prompt, "Paste the antigravity callback URL (or press Enter to keep waiting): ")
-			continue
 		case input := <-manualInputCh:
 			manualInputCh = nil
 			manualInputErrCh = nil
-			parsed, errParse := misc.ParseOAuthCallback(input)
+			trimmed := strings.TrimSpace(input)
+			parsed, errParse := misc.ParseOAuthCallback(trimmed)
 			if errParse != nil {
-				return nil, errParse
+				if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n=:/?#") {
+					return nil, errParse
+				}
+				// Native agy accepts a bare authorization code from the prompt.
+				parsed = &misc.OAuthCallback{Code: trimmed}
 			}
 			if parsed == nil {
+				manualInputCh, manualInputErrCh = misc.AsyncPrompt(opts.Prompt, promptText)
 				continue
 			}
-			cbRes = callbackResult{
-				Code:  parsed.Code,
-				State: parsed.State,
-				Error: parsed.Error,
-			}
+			cbRes = callbackResult{Code: parsed.Code, State: parsed.State, Error: parsed.Error}
 			break waitForCallback
 		case errManual := <-manualInputErrCh:
 			return nil, errManual
@@ -154,14 +118,13 @@ waitForCallback:
 	if cbRes.Error != "" {
 		return nil, fmt.Errorf("antigravity: authentication denied")
 	}
-	if cbRes.State != state {
+	if cbRes.State != "" && cbRes.State != state {
 		return nil, fmt.Errorf("antigravity: invalid state")
 	}
 	if cbRes.Code == "" {
 		return nil, fmt.Errorf("antigravity: missing authorization code")
 	}
 
-	closeAntigravityCallbackServer(srv)
 	return completeAntigravityUnifiedLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
 }
 

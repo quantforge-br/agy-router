@@ -132,7 +132,6 @@ func TestAntigravityLoginRespectsContextCancel(t *testing.T) {
 		}, nil
 	})
 
-	freePort := allocateFreeCallbackPort(t)
 	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -149,8 +148,11 @@ func TestAntigravityLoginRespectsContextCancel(t *testing.T) {
 
 	go func() {
 		record, errLogin := AntigravityAuthenticator{}.Login(waitCtx, &config.Config{}, &LoginOptions{
-			NoBrowser:    true,
-			CallbackPort: freePort,
+			NoBrowser: true,
+			Prompt: func(string) (string, error) {
+				<-waitCtx.Done()
+				return "", waitCtx.Err()
+			},
 		})
 		doneCh <- loginResult{auth: record, err: errLogin}
 	}()
